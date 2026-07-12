@@ -1,0 +1,982 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import traceback
+from pathlib import Path
+from typing import Any, Sequence
+from contextlib import nullcontext
+
+import numpy as np
+import torch
+from hydra import compose, initialize_config_dir
+from omegaconf import DictConfig, OmegaConf
+from torch.utils.data import DataLoader
+
+from rgbd_seg.checkpoints import (
+    best_filename,
+    choose_best_source,
+    save_best_ema_checkpoint,
+    save_best_raw_checkpoint,
+    save_last_checkpoint,
+    should_update_best,
+)
+from rgbd_seg.ema import ExponentialMovingAverage
+from rgbd_seg.data import RGBDDataset
+from rgbd_seg.manifest import build_split_manifest, read_manifest, write_manifest_records
+from rgbd_seg.metrics import build_confusion_matrix
+from rgbd_seg.optim import LeSamOptimizer
+from rgbd_seg.trainer import (
+    build_rgbd_losses,
+    build_rgbd_model,
+    build_rgbd_optimizer,
+    compute_rgbd_loss,
+    prepare_rgbd_batch,
+    run_lesam_step,
+)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONF_ROOT = REPO_ROOT / "conf"
+MANIFEST_REQUIRED_FIELDS = (
+    "split",
+    "basename",
+    "rgb_relative_path",
+    "depth_relative_path",
+    "mask_relative_path",
+    "width",
+    "height",
+    "rgb_mode",
+    "rgb_dtype",
+    "depth_dtype",
+    "mask_dtype",
+    "mask_labels",
+)
+
+REQUIRED_RUN_MANIFEST_FIELDS = (
+    "run_dir",
+    "seed",
+    "target_git_sha",
+    "data_root",
+    "dataset_manifest_path",
+    "dataset_manifest_hash",
+    "iterations",
+    "artifacts",
+    "final_loss",
+    "metrics",
+    "metric_artifacts",
+    "artifact_hashes",
+)
+_VALID_SPLITS = ("train", "valid")
+
+
+def _record_optimizer_mode_event(
+    events: list[dict[str, Any]],
+    optimizer: object,
+    mode: str,
+    *,
+    iteration: int,
+) -> None:
+    events.append(
+        {
+            "iteration": iteration,
+            "mode": mode,
+            "optimizer": type(optimizer).__name__,
+        }
+    )
+
+
+def _apply_optimizer_mode(
+    optimizer: object,
+    mode: str,
+    events: list[dict[str, Any]],
+    *,
+    iteration: int,
+) -> None:
+    method = getattr(optimizer, mode, None)
+    if not callable(method):
+        return
+    method()
+    _record_optimizer_mode_event(events, optimizer, mode, iteration=iteration)
+
+
+SUPPORTED_PRECISIONS = ("fp32", "fp16", "bf16")
+
+
+def _resolve_device(value: str | torch.device) -> torch.device:
+    if isinstance(value, torch.device):
+        device = value
+    else:
+        token = str(value).strip().lower()
+        if not token:
+            raise ValueError("device must not be empty")
+        if token == "cuda":
+            token = "cuda:0"
+        device = torch.device(token)
+
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available in this environment")
+    if device.type not in {"cpu", "cuda"}:
+        raise ValueError(f"unsupported device type: {device.type!r}")
+    return device
+
+
+def _resolve_precision(
+    precision: str,
+    *,
+    device: torch.device,
+) -> tuple[str, torch.dtype | None]:
+    normalized = str(precision).strip().lower()
+    if normalized not in SUPPORTED_PRECISIONS:
+        raise ValueError(f"unsupported precision {precision!r}; expected fp32, fp16, or bf16")
+    if normalized == "fp32":
+        return "fp32", None
+    if normalized == "fp16" and device.type != "cuda":
+        raise ValueError("fp16 precision requires CUDA device")
+    dtype = torch.float16 if normalized == "fp16" else torch.bfloat16
+    return normalized, dtype
+
+
+def _resolve_scaler(
+    precision: str,
+    *,
+    device: torch.device,
+) -> torch.amp.GradScaler | None:
+    if precision != "fp16" or device.type != "cuda":
+        return None
+    return torch.amp.GradScaler(device_type="cuda")
+
+
+def _autocast_context(
+    precision: str,
+    *,
+    device: torch.device,
+):
+    if precision == "fp32":
+        return nullcontext()
+    dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+    return torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=True)
+
+
+class _NullScheduler:
+    def state_dict(self) -> dict[str, Any]:
+        return {}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            raise TypeError("scheduler state must be a dict")
+
+
+class _NullScaler:
+    def unscale_(self, optimizer: object) -> None:
+        return None
+
+    def scale(self, loss: torch.Tensor) -> torch.Tensor:
+        return loss
+
+    def step(self, optimizer: object) -> None:
+        optimizer.step()  # type: ignore[arg-type]
+
+    def update(self) -> None:
+        return None
+
+    def state_dict(self) -> dict[str, Any]:
+        return {}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            raise TypeError("scaler state must be a dict")
+
+
+def compose_rgbd_config(overrides: Sequence[str] | None = None) -> DictConfig:
+    prepared_overrides = [
+        str(override).strip() for override in list(overrides or []) if str(override).strip()
+    ]
+    prepared_overrides = [override for override in prepared_overrides if override != "job"]
+
+    with initialize_config_dir(config_dir=str(CONF_ROOT), version_base=None):
+        cfg = compose(
+            config_name="config",
+            overrides=prepared_overrides,
+            return_hydra_config=True,
+        )
+    try:
+        data_root = cfg.data.root
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("data.root is required") from exc
+    if not data_root:
+        raise ValueError("data.root is required")
+    if not Path(data_root).is_absolute():
+        raise ValueError("data.root must be an absolute path")
+    return cfg
+
+
+def _absolute_git_sha() -> str:
+    head_path = REPO_ROOT / ".git" / "HEAD"
+    if not head_path.is_file():
+        raise RuntimeError("cannot resolve git SHA: .git/HEAD missing")
+
+    head_contents = head_path.read_text(encoding="utf-8").strip()
+    if head_contents.startswith("ref: "):
+        ref = head_contents.split(" ", 1)[1]
+        ref_path = (REPO_ROOT / ".git" / ref).resolve()
+        if ref_path.is_file():
+            return ref_path.read_text(encoding="utf-8").strip().splitlines()[0]
+        packed_refs = REPO_ROOT / ".git" / "packed-refs"
+        if packed_refs.is_file():
+            for line in packed_refs.read_text(encoding="utf-8").splitlines():
+                if not line or line.startswith("#") or line.startswith("^"):
+                    continue
+                sha, target = line.split()
+                if target == ref:
+                    return sha
+        raise RuntimeError(f"cannot resolve git SHA from ref: {ref}")
+
+    if len(head_contents) == 40 and all(char in "0123456789abcdef" for char in head_contents):
+        return head_contents
+    raise RuntimeError("invalid .git/HEAD format")
+
+
+def _to_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _resolve_run_directory(cfg: DictConfig, run_dir: Path | None) -> Path:
+    configured = Path(str(cfg.hydra.run.dir))
+    if configured.is_absolute():
+        base = configured
+    elif run_dir is None:
+        base = REPO_ROOT / configured
+    else:
+        base = Path(run_dir)
+    if not base.is_absolute():
+        base = REPO_ROOT / base
+    return base.resolve()
+
+
+def _validate_dataset_manifest(records: Sequence[dict[str, Any]]) -> None:
+    if not records:
+        raise ValueError("manifest contains no records")
+    seen_splits: set[str] = set()
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise ValueError(f"manifest record at index {index} is not a mapping")
+        missing = [field for field in MANIFEST_REQUIRED_FIELDS if field not in record]
+        if missing:
+            raise ValueError(f"manifest record at index {index} missing fields: {missing}")
+        split = record.get("split")
+        if isinstance(split, str):
+            seen_splits.add(split)
+    required = [split for split in _VALID_SPLITS if split not in seen_splits]
+    if required:
+        raise ValueError(f"manifest missing required split(s): {required}")
+
+
+def _compute_mdice_from_confusion(
+    confusion: Any, *, empty_class_policy: str = "skip"
+) -> dict[str, Any]:
+    confusion_tensor = torch.as_tensor(confusion, dtype=torch.float64)
+    if confusion_tensor.ndim != 2 or confusion_tensor.size(0) != confusion_tensor.size(1):
+        raise ValueError("confusion must be a square matrix")
+    if confusion_tensor.size(0) == 0:
+        raise ValueError("num_classes must be positive")
+
+    true_pos = torch.diag(confusion_tensor)
+    pred_sum = confusion_tensor.sum(dim=1)
+    target_sum = confusion_tensor.sum(dim=0)
+    denominator = pred_sum + target_sum
+
+    per_class: list[float | None] = []
+    include: list[float] = []
+    for class_index in range(confusion_tensor.size(0)):
+        denominator_value = float(denominator[class_index].item())
+        if denominator_value <= 0:
+            if empty_class_policy == "skip":
+                dice = None
+            elif empty_class_policy == "zero":
+                dice = 0.0
+            elif empty_class_policy == "one":
+                dice = 1.0
+            else:
+                raise ValueError(f"unknown empty class policy: {empty_class_policy}")
+        else:
+            dice = float((2.0 * true_pos[class_index]) / denominator[class_index])
+        if dice is not None:
+            include.append(dice)
+        per_class.append(dice)
+
+    if include:
+        mean_dice = float(sum(include) / len(include))
+    else:
+        mean_dice = 0.0
+
+    return {
+        "confusion_matrix": confusion_tensor.long().cpu().tolist(),
+        "per_class_dice": per_class,
+        "mean_dice": mean_dice,
+        "sample_count": int(confusion_tensor.sum().item()),
+        "empty_class_policy": empty_class_policy,
+    }
+
+
+def _evaluate_split(
+    model: torch.nn.Module,
+    ema: ExponentialMovingAverage,
+    dataloader: DataLoader[tuple[Any, Any, Any]],
+    *,
+    device: torch.device,
+    num_classes: int,
+    ignore_index: int,
+    target_height: int,
+    target_width: int,
+    mean: Sequence[float],
+    std: Sequence[float],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw_confusion = torch.zeros((num_classes, num_classes), dtype=torch.long, device="cpu")
+    ema_confusion = torch.zeros((num_classes, num_classes), dtype=torch.long, device="cpu")
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            for rgb, depth, mask in dataloader:
+                data, target = prepare_rgbd_batch(
+                    rgb=rgb,
+                    depth=depth,
+                    mask=mask,
+                    target_height=target_height,
+                    target_width=target_width,
+                    mean=mean,
+                    std=std,
+                    device=device,
+                )
+
+                raw_outputs = model(data)
+                raw_preds = raw_outputs[0].argmax(dim=1)
+                raw_confusion += build_confusion_matrix(
+                    raw_preds,
+                    target,
+                    num_classes=num_classes,
+                    ignore_index=ignore_index,
+                ).cpu()
+
+                with ema.swap_in():
+                    ema_outputs = model(data)
+                    ema_preds = ema_outputs[0].argmax(dim=1)
+                    ema_confusion += build_confusion_matrix(
+                        ema_preds,
+                        target,
+                        num_classes=num_classes,
+                        ignore_index=ignore_index,
+                    ).cpu()
+    finally:
+        if was_training:
+            model.train()
+
+    return (
+        _compute_mdice_from_confusion(raw_confusion),
+        _compute_mdice_from_confusion(ema_confusion),
+    )
+
+
+def _build_best_selection_reason(
+    raw_metric: float | None,
+    ema_metric: float | None,
+    *,
+    prefer: str,
+    selected: str | None,
+) -> dict[str, Any]:
+    return {
+        "prefer": prefer,
+        "raw_metric": raw_metric,
+        "ema_metric": ema_metric,
+        "selected": selected,
+        "rule": "best_raw if raw_metric > ema_metric; best_ema otherwise unless tie and prefer==ema",
+    }
+
+
+def _resolve_data_root(cfg_data_root: str | Path) -> Path:
+    root = Path(cfg_data_root)
+    if not root.is_absolute():
+        raise ValueError("data.root must be an absolute path")
+    if not root.exists():
+        raise FileNotFoundError(f"data.root does not exist: {root}")
+    if not root.is_dir():
+        raise NotADirectoryError(f"data.root is not a directory: {root}")
+    return root.resolve()
+
+
+def _write_resolved_config(cfg: DictConfig, path: Path) -> None:
+    try:
+        text = OmegaConf.to_yaml(cfg, resolve=True)
+    except Exception:
+        payload = OmegaConf.to_container(cfg, resolve=False)
+        if isinstance(payload, dict):
+            hydra_section = payload.get("hydra")
+            if isinstance(hydra_section, dict):
+                hydra_section = dict(hydra_section)
+                hydra_section.pop("sweep", None)
+                hydra_section.pop("job", None)
+                hydra_run = hydra_section.get("run")
+                if isinstance(hydra_run, dict):
+                    hydra_run = dict(hydra_run)
+                else:
+                    hydra_run = {}
+                hydra_run["dir"] = str(path.parent)
+                hydra_section["run"] = hydra_run
+                payload["hydra"] = hydra_section
+        text = OmegaConf.to_yaml(payload)
+    path.write_text(text, encoding="utf-8")
+
+
+def _build_manifest(
+    *,
+    cfg: DictConfig,
+    manifest_path: Path | None,
+    data_root: Path,
+    manifest_dir: Path,
+) -> Path:
+    if manifest_path is not None:
+        source = manifest_path
+        if not source.is_file():
+            raise FileNotFoundError(f"manifest not found: {source}")
+        destination = manifest_dir / source.name
+        destination.write_bytes(source.read_bytes())
+        return destination
+
+    destination = manifest_dir / "dataset_manifest.jsonl"
+    class_values = list(range(int(cfg.data.class_count)))
+    split_records: list[dict[str, Any]] = []
+    for split in _VALID_SPLITS:
+        split_records.extend(
+            build_split_manifest(
+                root=data_root,
+                split=split,
+                output=manifest_dir / f"dataset_manifest_{split}.jsonl",
+                class_values=class_values,
+            )
+        )
+    write_manifest_records(split_records, destination)
+    return destination
+
+
+def run_rgbd_cpu_smoke(
+    overrides: Sequence[str] | None = None,
+    *,
+    data_root: str | Path | None = None,
+    manifest_path: str | Path | None = None,
+    run_dir: str | Path | None = None,
+    device: str | torch.device = "cpu",
+    precision: str = "fp32",
+) -> dict[str, Any]:
+    compose_overrides = list(overrides or [])
+    if data_root is not None:
+        data_root_text = str(data_root)
+        compose_overrides = [
+            override for override in compose_overrides if not str(override).startswith("data.root=")
+        ]
+        compose_overrides.append(f"data.root={data_root_text}")
+    cfg = compose_rgbd_config(overrides=compose_overrides)
+    resolved_data_root = _resolve_data_root(data_root if data_root is not None else cfg.data.root)
+
+    seed = int(cfg.seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    target_device = _resolve_device(device)
+    resolved_precision, _ = _resolve_precision(precision, device=target_device)
+    scaler = _resolve_scaler(resolved_precision, device=target_device)
+
+    if target_device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+        torch.cuda.set_device(target_device)
+        if torch.backends.cudnn.is_available():
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+
+    output_run_dir = _resolve_run_directory(cfg, Path(run_dir) if run_dir is not None else None)
+    logs_dir = output_run_dir / "logs"
+    checkpoints_dir = output_run_dir / "checkpoints"
+    manifest_dir = output_run_dir / "manifest"
+
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_config_path = output_run_dir / "resolved_config.yaml"
+    _write_resolved_config(cfg, resolved_config_path)
+
+    manifest_copy = _build_manifest(
+        cfg=cfg,
+        manifest_path=Path(manifest_path) if manifest_path is not None else None,
+        data_root=resolved_data_root,
+        manifest_dir=manifest_dir,
+    )
+    manifest_records = read_manifest(manifest_copy)
+    _validate_dataset_manifest(manifest_records)
+    manifest_hash = _to_sha256(manifest_copy)
+
+    max_iterations = int(cfg.train.max_iterations)
+    batch_size = int(cfg.train.batch_size)
+    num_workers = int(getattr(cfg.train, "num_workers", 0) or 0)
+
+    dataset = RGBDDataset(
+        root=resolved_data_root,
+        split="train",
+        manifest=manifest_copy,
+        depth_scale=float(cfg.data.depth_scale),
+        class_values=list(range(int(cfg.data.class_count))),
+    )
+    dataloader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        drop_last=False,
+    )
+    valid_dataset = RGBDDataset(
+        root=resolved_data_root,
+        split="valid",
+        manifest=manifest_copy,
+        depth_scale=float(cfg.data.depth_scale),
+        class_values=list(range(int(cfg.data.class_count))),
+    )
+    valid_dataloader = DataLoader(
+        valid_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        drop_last=False,
+    )
+
+    model = build_rgbd_model(
+        backbone=str(cfg.model.backbone),
+        n_classes=int(cfg.model.n_classes),
+        in_channels=int(cfg.model.in_channels),
+        use_boundary_8=bool(getattr(cfg.model, "use_boundary_8", True)),
+    )
+    model = model.to(target_device)
+    model = model.train()
+
+    main_criterion, aux_criterion, boundary_criterion = build_rgbd_losses()
+    main_criterion = main_criterion.to(target_device)
+    aux_criterion = aux_criterion.to(target_device)
+    if boundary_criterion is not None:
+        boundary_criterion = boundary_criterion.to(target_device)
+    optimizer = build_rgbd_optimizer(
+        model.parameters(),
+        kind=str(cfg.optimizer.name),
+        lr=float(cfg.optimizer.lr),
+        momentum=float(getattr(cfg.optimizer, "momentum", 0.9)),
+        weight_decay=float(getattr(cfg.optimizer, "weight_decay", 0.0005)),
+        base_optimizer=str(getattr(cfg.optimizer, "base_optimizer", "AdamW")),
+        sigma=float(getattr(cfg.optimizer, "sigma", 0.05)),
+        adaptive=bool(getattr(cfg.optimizer, "adaptive", False)),
+    )
+
+    ema = ExponentialMovingAverage(
+        model,
+        decay=float(cfg.checkpoint.ema_decay),
+        warmup=int(cfg.checkpoint.ema_warmup),
+    )
+    scheduler = _NullScheduler()
+    scaler = _resolve_scaler(resolved_precision, device=target_device) or _NullScaler()
+
+    metric_name = "mDice"
+    raw_best_metric: float | None = None
+    ema_best_metric: float | None = None
+    best_raw_checkpoint: Path | None = None
+    best_ema_checkpoint: Path | None = None
+    best_checkpoint: Path | None = None
+    best_source: str | None = None
+    best_selection_reason: dict[str, Any] | None = None
+    final_loss = float("nan")
+    final_metric: dict[str, Any] = {}
+    final_metric_ema: dict[str, Any] = {}
+    optimizer_mode_events: list[dict[str, Any]] = []
+
+    iteration = 0
+    for rgb, depth, mask in dataloader:
+        if iteration >= max_iterations:
+            break
+        current_iteration = iteration + 1
+
+        _apply_optimizer_mode(
+            optimizer, "train", optimizer_mode_events, iteration=current_iteration
+        )
+
+        data, target = prepare_rgbd_batch(
+            rgb=rgb,
+            depth=depth,
+            mask=mask,
+            target_height=int(cfg.data.image_height),
+            target_width=int(cfg.data.image_width),
+            mean=cfg.model.normalization.mean,
+            std=cfg.model.normalization.std,
+            device=target_device,
+        )
+
+        autocast_ctx = _autocast_context(resolved_precision, device=target_device)
+
+        def _loss_fn() -> torch.Tensor:
+            with autocast_ctx:
+                outputs = model(data)
+                return compute_rgbd_loss(
+                    outputs=outputs,
+                    mask=target,
+                    main_criterion=main_criterion,
+                    aux_criterion=aux_criterion,
+                    boundary_criterion=boundary_criterion,
+                )
+
+        if isinstance(optimizer, LeSamOptimizer):
+            first_loss, second_loss = run_lesam_step(
+                _loss_fn,
+                optimizer=optimizer,
+                scaler=scaler,
+                model=model,
+                batch_size=batch_size,
+            )
+            current_loss = first_loss + second_loss
+        else:
+            optimizer.zero_grad(set_to_none=True)
+            current_loss = _loss_fn()
+            scaler.scale(current_loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+
+        if not torch.isfinite(current_loss).all():
+            raise ValueError("loss is not finite")
+        final_loss = float(current_loss.item())
+        ema.update()
+
+        _apply_optimizer_mode(optimizer, "eval", optimizer_mode_events, iteration=current_iteration)
+        final_metric, final_metric_ema = _evaluate_split(
+            model,
+            ema,
+            valid_dataloader,
+            device=target_device,
+            num_classes=int(cfg.model.n_classes),
+            ignore_index=int(cfg.data.ignore_value),
+            target_height=int(cfg.data.image_height),
+            target_width=int(cfg.data.image_width),
+            mean=cfg.model.normalization.mean,
+            std=cfg.model.normalization.std,
+        )
+
+        raw_metric = float(final_metric["mean_dice"])
+        ema_metric = float(final_metric_ema["mean_dice"])
+        if bool(cfg.checkpoint.save_raw):
+            if should_update_best(raw_best_metric, raw_metric):
+                best_raw_path = best_filename(checkpoints_dir, "raw", metric_name=metric_name)
+                save_best_raw_checkpoint(
+                    best_raw_path,
+                    model=model,
+                    metric_name=metric_name,
+                    metric_value=raw_metric,
+                    iteration=iteration + 1,
+                    in_channels=int(cfg.model.in_channels),
+                    n_classes=int(cfg.model.n_classes),
+                    overwrite=True,
+                )
+                best_raw_checkpoint = best_raw_path
+                raw_best_metric = raw_metric
+                if not best_raw_checkpoint.is_file():
+                    raise RuntimeError(
+                        f"best raw checkpoint missing after save: {best_raw_checkpoint}"
+                    )
+
+        if bool(cfg.checkpoint.save_ema):
+            if should_update_best(ema_best_metric, ema_metric):
+                best_ema_path = best_filename(checkpoints_dir, "ema", metric_name=metric_name)
+                save_best_ema_checkpoint(
+                    best_ema_path,
+                    model=model,
+                    ema=ema,
+                    metric_name=metric_name,
+                    metric_value=ema_metric,
+                    iteration=iteration + 1,
+                    in_channels=int(cfg.model.in_channels),
+                    n_classes=int(cfg.model.n_classes),
+                    overwrite=True,
+                )
+                best_ema_checkpoint = best_ema_path
+                ema_best_metric = ema_metric
+                if not best_ema_checkpoint.is_file():
+                    raise RuntimeError(
+                        f"best EMA checkpoint missing after save: {best_ema_checkpoint}"
+                    )
+
+        last_checkpoint_path = checkpoints_dir / "last.pth"
+        save_last_checkpoint(
+            last_checkpoint_path,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+            ema=ema,
+            in_channels=int(cfg.model.in_channels),
+            n_classes=int(cfg.model.n_classes),
+            iteration=iteration + 1,
+        )
+        if not last_checkpoint_path.is_file():
+            raise RuntimeError(f"last checkpoint missing after save: {last_checkpoint_path}")
+        iteration += 1
+
+    if iteration == 0:
+        raise RuntimeError("no training iteration was executed")
+
+    if bool(cfg.checkpoint.save_best):
+        best_source = choose_best_source(
+            raw_metric if not math.isnan(raw_metric) else None,
+            ema_metric if not math.isnan(ema_metric) else None,
+            prefer=str(cfg.checkpoint.best_source),
+        )
+        if best_source == "best_raw":
+            best_checkpoint = best_raw_checkpoint
+        elif best_source == "best_ema":
+            best_checkpoint = best_ema_checkpoint
+    best_selection_reason = _build_best_selection_reason(
+        raw_metric if not math.isnan(raw_metric) else None,
+        ema_metric if not math.isnan(ema_metric) else None,
+        prefer=str(cfg.checkpoint.best_source),
+        selected=best_source,
+    )
+
+    artifacts = {
+        "resolved_config": str(resolved_config_path),
+        "dataset_manifest": str(manifest_copy),
+        "log": str(logs_dir / "train.log"),
+        "last_checkpoint": str(checkpoints_dir / "last.pth"),
+        "best_raw_checkpoint": str(best_raw_checkpoint) if best_raw_checkpoint else None,
+        "best_ema_checkpoint": str(best_ema_checkpoint) if best_ema_checkpoint else None,
+        "best_checkpoint": str(best_checkpoint) if best_checkpoint else None,
+    }
+
+    artifact_hashes = {
+        "resolved_config": _to_sha256(resolved_config_path),
+        "dataset_manifest": _to_sha256(manifest_copy),
+        "last_checkpoint": _to_sha256(checkpoints_dir / "last.pth"),
+    }
+    if best_raw_checkpoint is not None:
+        artifact_hashes["best_raw_checkpoint"] = _to_sha256(best_raw_checkpoint)
+    if best_ema_checkpoint is not None:
+        artifact_hashes["best_ema_checkpoint"] = _to_sha256(best_ema_checkpoint)
+    if best_checkpoint is not None:
+        artifact_hashes["best_checkpoint"] = _to_sha256(best_checkpoint)
+
+    run_manifest = {
+        "run_dir": str(output_run_dir),
+        "seed": seed,
+        "device": str(target_device),
+        "precision": resolved_precision,
+        "requested_precision": precision,
+        "target_git_sha": _absolute_git_sha(),
+        "data_root": str(resolved_data_root),
+        "dataset_manifest_path": str(manifest_copy),
+        "dataset_manifest_hash": manifest_hash,
+        "iterations": iteration,
+        "artifacts": artifacts,
+        "final_loss": final_loss,
+        "metrics": {
+            "raw": final_metric,
+            "ema": final_metric_ema,
+            "best_source": best_source,
+            "best_selection_reason": best_selection_reason,
+        },
+        "metric_artifacts": {
+            "raw": final_metric,
+            "ema": final_metric_ema,
+            "best_source": best_source,
+            "best_selection_reason": best_selection_reason,
+        },
+        "artifact_hashes": artifact_hashes,
+        "config_overrides": compose_overrides,
+        "status": "ok",
+        "exit_code": 0,
+        "batch_size": batch_size,
+        "num_workers": num_workers,
+        "optimizer_mode_events": optimizer_mode_events,
+    }
+
+    run_manifest_path = manifest_dir / "run_manifest.json"
+    run_manifest_path.write_text(
+        json.dumps(run_manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    log_path = logs_dir / "train.log"
+    log_payload = {
+        "status": "ok",
+        "run_manifest": str(run_manifest_path),
+        "optimizer_mode_events": optimizer_mode_events,
+        "metrics": {
+            "raw": final_metric,
+            "ema": final_metric_ema,
+            "best_source": best_source,
+            "best_selection_reason": best_selection_reason,
+        },
+    }
+    log_path.write_text(
+        json.dumps(log_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    artifact_hashes["log"] = _to_sha256(log_path)
+    run_manifest["artifact_hashes"] = artifact_hashes
+    run_manifest_path.write_text(
+        json.dumps(run_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    return {
+        "run_dir": str(output_run_dir),
+        "run_manifest_path": str(run_manifest_path),
+        "manifest_hash": manifest_hash,
+        "loss": final_loss,
+        "iterations": iteration,
+        "artifacts": artifacts,
+        "artifact_hashes": artifact_hashes,
+    }
+
+
+def _parse_overrides(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _strip_assignment(value: str | None, key: str) -> str | None:
+    if value is None:
+        return None
+    token = str(value).strip()
+    prefix = f"{key}="
+    if token.startswith(prefix):
+        token = token[len(prefix) :]
+    return token or None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="RGB-D smoke trainer")
+    parser.add_argument("--cfg", default="", help="Comma separated Hydra overrides")
+    parser.add_argument("--data-root", default=None, help="Override data.root")
+    parser.add_argument("--device", default="cpu", help="Target device (cpu or cuda)")
+    parser.add_argument(
+        "--precision",
+        default="fp32",
+        help="Precision for autocast/AMP (fp32, fp16, bf16)",
+    )
+    parser.add_argument("--manifest", default=None, help="Manifest path")
+    parser.add_argument(
+        "--run-dir",
+        default=None,
+        help="Override run directory (defaults to hydra.run.dir resolved form config)",
+    )
+    args = parser.parse_args()
+
+    overrides = _parse_overrides(args.cfg)
+    if args.data_root is not None:
+        overrides.append(f"data.root={args.data_root}")
+
+    device_arg = _strip_assignment(args.device, "device") or "cpu"
+    precision_arg = _strip_assignment(args.precision, "precision") or "fp32"
+    run_dir_arg = _strip_assignment(args.run_dir, "run_dir")
+
+    try:
+        cfg = compose_rgbd_config(overrides=overrides)
+        output_run_dir = _resolve_run_directory(
+            cfg, Path(run_dir_arg) if run_dir_arg is not None else None
+        )
+        logs_dir = output_run_dir / "logs"
+        manifest_dir = output_run_dir / "manifest"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        resolved_data_root = _resolve_data_root(
+            args.data_root if args.data_root is not None else cfg.data.root
+        )
+        resolved_device = _resolve_device(device_arg)
+        resolved_precision, _ = _resolve_precision(precision_arg, device=resolved_device)
+
+        result = run_rgbd_cpu_smoke(
+            overrides=overrides,
+            data_root=args.data_root,
+            manifest_path=args.manifest,
+            run_dir=output_run_dir,
+            device=resolved_device,
+            precision=resolved_precision,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
+    except Exception as exc:
+        error_trace = traceback.format_exc()
+        if "output_run_dir" in locals():
+            fallback_run_dir = output_run_dir
+        elif args.run_dir is not None:
+            fallback_run_dir = Path(args.run_dir)
+        else:
+            fallback_run_dir = Path("runs") / "rgbd" / "failed_smoke_runs"
+        fallback_run_dir.mkdir(parents=True, exist_ok=True)
+        logs_dir = fallback_run_dir / "logs"
+        manifest_dir = fallback_run_dir / "manifest"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        error_trace_path = logs_dir / "error_trace.txt"
+        if error_trace_path is not None:
+            error_trace_path.write_text(error_trace, encoding="utf-8")
+
+        run_manifest_path = manifest_dir / "run_manifest.json"
+
+        failure_manifest = {
+            "run_dir": str(fallback_run_dir),
+            "seed": int(cfg.seed) if "cfg" in locals() else None,
+            "target_git_sha": _absolute_git_sha() if "cfg" in locals() else None,
+            "data_root": str(resolved_data_root) if "resolved_data_root" in locals() else None,
+            "dataset_manifest_path": str(args.manifest) if args.manifest is not None else None,
+            "dataset_manifest_hash": None,
+            "iterations": 0,
+            "artifacts": {},
+            "final_loss": None,
+            "metrics": {"raw": None, "ema": None, "best_source": None},
+            "metric_artifacts": {"raw": None, "ema": None, "best_source": None},
+            "artifact_hashes": {},
+            "config_overrides": overrides,
+            "status": "error",
+            "error": {
+                "type": type(exc).__name__,
+                "message": str(exc),
+                "trace_file": str(error_trace_path) if error_trace_path is not None else None,
+            },
+            "exit_code": 1,
+            "device": str(resolved_device) if "resolved_device" in locals() else args.device,
+            "precision": str(resolved_precision)
+            if "resolved_precision" in locals()
+            else str(args.precision),
+        }
+        run_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        run_manifest_path.write_text(
+            json.dumps(failure_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        print(
+            json.dumps(
+                {
+                    "status": "error",
+                    "run_dir": str(failure_manifest["run_dir"]),
+                    "run_manifest_path": str(run_manifest_path),
+                    "error": failure_manifest["error"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

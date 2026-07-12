@@ -1,0 +1,16 @@
+# Top-level Hydra composition root.
+defaults:
+  - _self_
+  - data: refined
+  - model: stdc2_rgbd
+  - optimizer: sgd
+  - train: default
+  - checkpoint: default
+  - export: logits
+
+seed: 1234
+work_name: rgbd_experiment
+
+hydra:
+  run:
+    dir: runs/${work_name}/${now:%Y%m%d_%H%M%S}

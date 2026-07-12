@@ -1,0 +1,10 @@
+name: stdc2_rgbd
+in_channels: 4
+n_classes: 3
+backbone: STDCNet1446
+input_height: ${data.image_height}
+input_width: ${data.image_width}
+normalization:
+  mean: [103.53, 116.28, 123.675, 0.0]
+  std: [57.375, 57.12, 58.395, 1.0]
+  bgr_to_rgb: false

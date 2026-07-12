@@ -1,0 +1,6 @@
+seed: 1234
+max_iterations: 1
+batch_size: 2
+num_workers: 0
+amp: false
+output_root: ${oc.env:STDC_RGBD_OUTPUT_ROOT, runs}

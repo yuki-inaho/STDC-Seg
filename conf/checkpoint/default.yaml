@@ -1,0 +1,8 @@
+resume: null
+load_from: null
+best_source: ema
+ema_decay: 0.999
+ema_warmup: 0
+save_raw: true
+save_ema: true
+save_best: true

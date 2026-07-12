@@ -1,0 +1,6 @@
+name: muon
+type: muon
+lr: 0.001
+momentum: 0.95
+weight_decay: 0.0001
+auxiliary_optimizer: adamw

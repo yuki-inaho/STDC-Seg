@@ -1,0 +1,4 @@
+seed: 1234
+max_iterations: 1
+batch_size: 1
+output_root: ${oc.env:STDC_RGBD_OUTPUT_ROOT, work_dirs}

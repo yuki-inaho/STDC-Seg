@@ -1,0 +1,7 @@
+root: ${oc.env:STDC_RGBD_DATA_ROOT}
+image_width: 736
+image_height: 512
+depth_scale: 0.001
+class_count: 3
+ignore_value: 255
+seed_from_path: null

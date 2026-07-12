@@ -39,12 +39,29 @@ Highlights:
 
 ## Prerequisites
 
-- Pytorch 1.1
-- Python 3.5.6
+- Python 3.10+ (this branch uses a dedicated uv-managed environment)
+- PyTorch 2.1.0 + CUDA 12.1 runtime for GPU execution
 - NVIDIA GPU
 - TensorRT v5.1.5.0 (Only need for testing inference speed)
 
 This repository has been trained on Tesla V100. Configurations (e.g batch size, image patch size) may need to be changed on different platforms. Also, for fair competition, we test the inference speed on NVIDIA GTX 1080Ti.
+
+## UV-based setup (RGB-D branch)
+
+Legacy `requirements.txt` is intentionally kept in the repository for compatibility record but is not used for this branch. This branch is managed with `uv` and `pyproject.toml`.
+
+```bash
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --frozen
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv run python -c "import torch; print(torch.__version__)"
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv run just env-doctor
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv run just test
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv run just lint
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv run just format-check
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv run just smoke-rgbd
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv run python tools/train_rgbd.py --cfg optimizer=sgd,export=logits
+```
+
+`just` is optional. If `just` is unavailable in the environment, run the equivalent commands directly with `uv run` as shown above.
 
 ## Installation
 
