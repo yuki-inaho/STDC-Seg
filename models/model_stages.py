@@ -277,6 +277,7 @@ class BiSeNet(nn.Module):
         in_channels=3,
         norm_layer=BatchNorm2d,
         use_depth_head=False,
+        use_skeleton_head=False,
         *args,
         **kwargs,
     ):
@@ -287,6 +288,7 @@ class BiSeNet(nn.Module):
         self.use_boundary_8 = use_boundary_8
         self.use_boundary_16 = use_boundary_16
         self.use_depth_head = use_depth_head
+        self.use_skeleton_head = use_skeleton_head
         # self.heat_map = heat_map
         self.cp = ContextPath(
             backbone,
@@ -328,6 +330,8 @@ class BiSeNet(nn.Module):
         self.conv_out_sp2 = BiSeNetOutput(sp2_inplanes, 64, 1, norm_layer=norm_layer)
         if self.use_depth_head:
             self.conv_out_depth = BiSeNetOutput(256, 64, 1, norm_layer=norm_layer)
+        if self.use_skeleton_head:
+            self.conv_out_skeleton = BiSeNetOutput(256, 64, 1, norm_layer=norm_layer)
         self.init_weight()
 
     def forward(self, x):
@@ -353,14 +357,21 @@ class BiSeNet(nn.Module):
         feat_out16 = F.interpolate(feat_out16, (H, W), mode="bilinear", align_corners=True)
         feat_out32 = F.interpolate(feat_out32, (H, W), mode="bilinear", align_corners=True)
 
-        # Optional depth-regression output, always appended as the LAST element.
+        # Optional geometry outputs. Order contract: the skeleton logit (when
+        # enabled) precedes the depth regression, and depth is always LAST.
         depth_outputs = ()
+        if self.use_skeleton_head:
+            feat_out_skeleton = self.conv_out_skeleton(feat_fuse)
+            feat_out_skeleton = F.interpolate(
+                feat_out_skeleton, (H, W), mode="bilinear", align_corners=True
+            )
+            depth_outputs = depth_outputs + (feat_out_skeleton,)
         if self.use_depth_head:
             feat_out_depth = self.conv_out_depth(feat_fuse)
             feat_out_depth = F.interpolate(
                 feat_out_depth, (H, W), mode="bilinear", align_corners=True
             )
-            depth_outputs = (feat_out_depth,)
+            depth_outputs = depth_outputs + (feat_out_depth,)
 
         if self.use_boundary_2 and self.use_boundary_4 and self.use_boundary_8:
             feat_out_sp2 = F.interpolate(feat_out_sp2, (H, W), mode="bilinear", align_corners=True)

@@ -329,11 +329,103 @@ class MaskedDepthL1Loss(nn.Module):
         return torch.abs(depth_pred - normalized_target)[valid].mean()
 
 
+class SkeletonBCEDiceLoss(nn.Module):
+    """BCE + soft-Dice loss for an extremely sparse 1-channel skeleton mask.
+
+    Skeleton pixels typically cover well under 1% of the image, so plain BCE
+    collapses to the background. The BCE term uses an automatic positive-class
+    weight (negative/positive pixel ratio per batch, clamped by ``max_pos_weight``)
+    unless a fixed ``pos_weight`` is supplied; the Dice term is inherently
+    balance-free. Targets without any positive pixel yield a finite loss that
+    stays connected to the autograd graph.
+    """
+
+    def __init__(
+        self,
+        *,
+        pos_weight: float | None = None,
+        max_pos_weight: float = 200.0,
+        dice_smooth: float = 1.0,
+    ) -> None:
+        super().__init__()
+        if pos_weight is not None and pos_weight <= 0:
+            raise ValueError("pos_weight must be positive when provided")
+        self.pos_weight = pos_weight
+        self.max_pos_weight = float(max_pos_weight)
+        self.dice_smooth = float(dice_smooth)
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if not torch.is_floating_point(logits):
+            raise TypeError("logits must be floating point")
+        if logits.ndim == 4:
+            if logits.shape[1] != 1:
+                raise ValueError("skeleton logits must have a single channel")
+            logits = logits.squeeze(1)
+        target = target.to(device=logits.device, dtype=logits.dtype)
+        if logits.shape != target.shape:
+            raise ValueError("skeleton logits and target must share spatial shape")
+
+        if self.pos_weight is not None:
+            pos_weight_value = self.pos_weight
+        else:
+            positive = float(target.sum().item())
+            negative = float(target.numel()) - positive
+            pos_weight_value = min(self.max_pos_weight, max(1.0, negative / max(positive, 1.0)))
+        pos_weight = torch.as_tensor(pos_weight_value, device=logits.device, dtype=logits.dtype)
+
+        bce = F.binary_cross_entropy_with_logits(logits, target, pos_weight=pos_weight)
+
+        probs = torch.sigmoid(logits)
+        intersection = (probs * target).sum()
+        denominator = probs.sum() + target.sum()
+        dice = 1.0 - (2.0 * intersection + self.dice_smooth) / (denominator + self.dice_smooth)
+        return bce + dice
+
+
+class SkeletonDepthL1Loss(nn.Module):
+    """MAE against a sparse reference depth, restricted to its own support.
+
+    The reference (e.g. a refined skeleton depth image) defines the supervised
+    region by its non-zero pixels; the prediction lives in standardised depth
+    space and the metric reference is normalised with ``(depth - mean) / std``.
+    Batches without any reference pixel yield a graph-connected zero loss.
+    """
+
+    def __init__(self, *, mean: float, std: float) -> None:
+        super().__init__()
+        if std <= 0:
+            raise ValueError("std must be positive")
+        self.mean = float(mean)
+        self.std = float(std)
+
+    def forward(self, depth_pred: torch.Tensor, depth_reference: torch.Tensor) -> torch.Tensor:
+        if not torch.is_floating_point(depth_pred):
+            raise TypeError("depth_pred must be floating point")
+        if depth_pred.ndim == 4:
+            if depth_pred.shape[1] != 1:
+                raise ValueError("depth_pred must have a single channel")
+            depth_pred = depth_pred.squeeze(1)
+        if depth_reference.ndim == 4:
+            depth_reference = depth_reference.squeeze(1)
+        depth_reference = depth_reference.to(device=depth_pred.device, dtype=depth_pred.dtype)
+        if depth_pred.shape != depth_reference.shape:
+            raise ValueError("depth_pred and depth_reference must share spatial shape")
+
+        valid = depth_reference > 0
+        if not bool(valid.any()):
+            return depth_pred.sum() * 0.0
+
+        normalized = (depth_reference - self.mean) / self.std
+        return torch.abs(depth_pred - normalized)[valid].mean()
+
+
 __all__ = [
     "OhemCELoss",
     "WeightedOhemCELoss",
     "DetailAggregateLoss",
     "MaskedDepthL1Loss",
+    "SkeletonBCEDiceLoss",
+    "SkeletonDepthL1Loss",
     "dice_loss_func",
     "AuxiliaryLoss",
 ]

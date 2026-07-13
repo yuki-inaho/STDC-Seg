@@ -12,6 +12,7 @@ from contextlib import nullcontext
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from hydra import compose, initialize_config_dir
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
@@ -591,6 +592,30 @@ def run_rgbd_cpu_smoke(
 
     depth_head_cfg = getattr(cfg.model, "depth_head", None)
     depth_head_enabled = bool(depth_head_cfg is not None and depth_head_cfg.enabled)
+    skeleton_head_cfg = getattr(cfg.model, "skeleton_head", None)
+    skeleton_head_enabled = bool(skeleton_head_cfg is not None and skeleton_head_cfg.enabled)
+
+    if skeleton_head_enabled:
+        geometry_root = skeleton_head_cfg.geometry_root
+        if not geometry_root:
+            raise ValueError(
+                "model.skeleton_head.geometry_root is required when the skeleton head is enabled"
+            )
+        from rgbd_seg.skeleton_data import RGBDGeometryDataset
+
+        dataset = RGBDGeometryDataset(
+            dataset,
+            geometry_root=str(geometry_root),
+            depth_scale=float(cfg.data.depth_scale),
+        )
+        dataloader = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=train_shuffle,
+            num_workers=num_workers,
+            drop_last=train_drop_last,
+            generator=train_generator if train_shuffle else None,
+        )
 
     model = build_rgbd_model(
         backbone=str(cfg.model.backbone),
@@ -598,6 +623,7 @@ def run_rgbd_cpu_smoke(
         in_channels=int(cfg.model.in_channels),
         use_boundary_8=bool(getattr(cfg.model, "use_boundary_8", True)),
         use_depth_head=depth_head_enabled,
+        use_skeleton_head=skeleton_head_enabled,
     )
     pretrain_report: dict[str, Any] | None = None
     if pretrain_backbone:
@@ -639,6 +665,28 @@ def run_rgbd_cpu_smoke(
     # its normalisation is identity; recover meters explicitly instead.
     depth_channel_mean = float(cfg.model.normalization.mean[3])
     depth_channel_std = float(cfg.model.normalization.std[3])
+
+    skeleton_criterion = None
+    skeleton_depth_criterion = None
+    skeleton_loss_weight = 0.0
+    skeleton_depth_loss_weight = 0.0
+    if skeleton_head_enabled:
+        from rgbd_seg.losses import SkeletonBCEDiceLoss, SkeletonDepthL1Loss
+
+        skeleton_loss_weight = float(skeleton_head_cfg.loss_weight)
+        skeleton_depth_loss_weight = float(skeleton_head_cfg.depth_loss_weight)
+        pos_weight_cfg = skeleton_head_cfg.pos_weight
+        skeleton_criterion = SkeletonBCEDiceLoss(
+            pos_weight=float(pos_weight_cfg) if pos_weight_cfg is not None else None
+        ).to(target_device)
+        if skeleton_depth_loss_weight > 0 and not depth_head_enabled:
+            raise ValueError(
+                "skeleton_head.depth_loss_weight > 0 requires model.depth_head.enabled=true"
+            )
+        skeleton_depth_criterion = SkeletonDepthL1Loss(
+            mean=float(depth_head_cfg.norm_mean),
+            std=float(depth_head_cfg.norm_std),
+        ).to(target_device)
     optimizer = build_rgbd_optimizer(
         model.parameters(),
         kind=str(cfg.optimizer.name),
@@ -680,7 +728,11 @@ def run_rgbd_cpu_smoke(
     iteration = 0
     batch_iterator = _cycle_batches(dataloader)
     for _ in range(max_iterations):
-        rgb, depth, mask = next(batch_iterator)
+        batch = next(batch_iterator)
+        if skeleton_head_enabled:
+            rgb, depth, mask, skeleton_gt, skeleton_depth_gt = batch
+        else:
+            rgb, depth, mask = batch
         current_iteration = iteration + 1
 
         _apply_optimizer_mode(
@@ -704,11 +756,40 @@ def run_rgbd_cpu_smoke(
         if depth_head_enabled:
             depth_target_meters = data[:, 3] * depth_channel_std + depth_channel_mean
 
+        skeleton_target = None
+        skeleton_depth_target = None
+        if skeleton_head_enabled:
+            target_hw = (int(cfg.data.image_height), int(cfg.data.image_width))
+            skeleton_target = torch.as_tensor(
+                skeleton_gt, dtype=torch.float32, device=target_device
+            )
+            skeleton_depth_target = torch.as_tensor(
+                skeleton_depth_gt, dtype=torch.float32, device=target_device
+            )
+            if skeleton_target.ndim == 2:
+                skeleton_target = skeleton_target.unsqueeze(0)
+            if skeleton_depth_target.ndim == 2:
+                skeleton_depth_target = skeleton_depth_target.unsqueeze(0)
+            if skeleton_target.shape[-2:] != target_hw:
+                skeleton_target = (
+                    F.interpolate(skeleton_target.unsqueeze(1), size=target_hw, mode="nearest")
+                    .squeeze(1)
+                    .clamp(0.0, 1.0)
+                )
+                skeleton_depth_target = F.interpolate(
+                    skeleton_depth_target.unsqueeze(1), size=target_hw, mode="nearest"
+                ).squeeze(1)
+
         def _loss_fn() -> torch.Tensor:
             with autocast_ctx:
                 outputs = model(data)
+                depth_pred = None
+                skeleton_pred = None
                 if depth_head_enabled:
                     depth_pred = outputs[-1]
+                    outputs = outputs[:-1]
+                if skeleton_head_enabled:
+                    skeleton_pred = outputs[-1]
                     outputs = outputs[:-1]
                 loss = compute_rgbd_loss(
                     outputs=outputs,
@@ -721,6 +802,14 @@ def run_rgbd_cpu_smoke(
                     loss = loss + depth_loss_weight * depth_criterion(
                         depth_pred, depth_target_meters, target
                     )
+                if skeleton_head_enabled:
+                    loss = loss + skeleton_loss_weight * skeleton_criterion(
+                        skeleton_pred, skeleton_target
+                    )
+                    if skeleton_depth_loss_weight > 0:
+                        loss = loss + skeleton_depth_loss_weight * skeleton_depth_criterion(
+                            depth_pred, skeleton_depth_target
+                        )
                 return loss
 
         if isinstance(optimizer, LeSamOptimizer):
@@ -921,6 +1010,21 @@ def run_rgbd_cpu_smoke(
                 "foreground_only": bool(depth_head_cfg.foreground_only),
             }
             if depth_head_enabled
+            else {"enabled": False}
+        ),
+        "skeleton_head": (
+            {
+                "enabled": True,
+                "loss_weight": skeleton_loss_weight,
+                "depth_loss_weight": skeleton_depth_loss_weight,
+                "pos_weight": (
+                    float(skeleton_head_cfg.pos_weight)
+                    if skeleton_head_cfg.pos_weight is not None
+                    else None
+                ),
+                "geometry_root": str(skeleton_head_cfg.geometry_root),
+            }
+            if skeleton_head_enabled
             else {"enabled": False}
         ),
     }

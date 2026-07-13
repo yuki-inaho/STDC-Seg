@@ -17,3 +17,15 @@ depth_head:
   norm_mean: 0.8525
   norm_std: 0.2744
   foreground_only: true
+skeleton_head:
+  enabled: false
+  loss_weight: 1.0
+  # Extra MAE on the depth output restricted to the skeleton-depth GT support.
+  # Both depth terms are means over their own region, so the pixel-count gap
+  # between the full mask and the sparse skeleton does not skew their scales;
+  # these weights only set the relative priority.
+  depth_loss_weight: 1.0
+  # null -> automatic negative/positive balancing per batch (clamped).
+  pos_weight: null
+  # Root that mirrors <split>/skeleton and <split>/skeleton_depth GT images.
+  geometry_root: ${oc.env:STDC_RGBD_GEOMETRY_ROOT, null}
