@@ -234,6 +234,63 @@ def test_run_manifest_contains_validation_raw_ema_mdice_and_best_selection_reaso
     assert "best_checkpoint" in artifact_hashes
 
 
+def test_training_runs_full_budget_beyond_one_epoch(tmp_path: Path) -> None:
+    # Only two train samples: with batch_size=2 that is a single batch per
+    # epoch. A single-pass loop would silently stop after one iteration; the
+    # cycling loader must keep going for the full requested budget.
+    data_root, manifest_path = _build_synthetic_manifest(tmp_path)
+    max_iterations = 5
+    result = run_rgbd_cpu_smoke(
+        overrides=[
+            "train=smoke",
+            f"train.max_iterations={max_iterations}",
+            "train.batch_size=2",
+        ],
+        data_root=data_root,
+        manifest_path=manifest_path,
+        run_dir=tmp_path / "rgbd_budget",
+    )
+    assert result["iterations"] == max_iterations
+
+    run_manifest = json.loads(Path(result["run_manifest_path"]).read_text(encoding="utf-8"))
+    assert run_manifest["iterations"] == max_iterations
+    sampling = run_manifest["train_sampling"]
+    assert sampling["shuffle"] is True
+    # dataset size equals batch_size here, so the drop_last guard must relax to
+    # avoid dropping the only batch.
+    assert sampling["drop_last"] is False
+    assert sampling["batches_per_epoch"] == 1
+    assert sampling["train_samples"] == 2
+    assert sampling["epochs_covered"] == max_iterations
+
+
+def test_val_interval_limits_evaluation_frequency(tmp_path: Path) -> None:
+    # With val_interval=3 over 4 iterations, evaluation runs at iter 3 and at
+    # the final iter 4 only. The optimizer "eval" mode events count the eval
+    # passes, so exactly two are expected.
+    data_root, manifest_path = _build_synthetic_manifest(tmp_path)
+    result = run_rgbd_cpu_smoke(
+        overrides=[
+            "train=smoke",
+            "train.max_iterations=4",
+            "train.batch_size=2",
+            "train.val_interval=3",
+        ],
+        data_root=data_root,
+        manifest_path=manifest_path,
+        run_dir=tmp_path / "rgbd_valint",
+    )
+    assert result["iterations"] == 4
+
+    run_manifest = json.loads(Path(result["run_manifest_path"]).read_text(encoding="utf-8"))
+    sampling = run_manifest["train_sampling"]
+    assert sampling["val_interval"] == 3
+    # Evaluation runs on the interval boundary (iter 3) and the final iter (4).
+    assert sampling["evaluated_iterations"] == [3, 4]
+    # best selection still produced because the final iteration evaluated
+    assert math.isfinite(run_manifest["metrics"]["raw"]["mean_dice"])
+
+
 def test_compose_requires_absolute_data_root() -> None:
     with pytest.raises(ValueError, match="data.root must be an absolute path"):
         compose_rgbd_config(["train=smoke", "data.root=relative/path"])

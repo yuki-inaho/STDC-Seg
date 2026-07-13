@@ -1,4 +1,7 @@
 seed: 1234
 max_iterations: 1
 batch_size: 1
+val_interval: 1
+shuffle: true
+drop_last: true
 output_root: ${oc.env:STDC_RGBD_OUTPUT_ROOT, work_dirs}

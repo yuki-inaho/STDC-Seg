@@ -467,6 +467,22 @@ def _build_manifest(
     return destination
 
 
+def _cycle_batches(dataloader: DataLoader[Any]) -> Any:
+    """Yield batches indefinitely, reshuffling on every epoch boundary.
+
+    Re-iterating a shuffling DataLoader draws a fresh permutation, so the
+    training loop can request any iteration budget without being capped at a
+    single epoch's batch count.
+    """
+    while True:
+        produced = False
+        for batch in dataloader:
+            produced = True
+            yield batch
+        if not produced:
+            raise RuntimeError("train dataloader produced no batches during an epoch")
+
+
 def run_rgbd_cpu_smoke(
     overrides: Sequence[str] | None = None,
     *,
@@ -527,6 +543,9 @@ def run_rgbd_cpu_smoke(
     max_iterations = int(cfg.train.max_iterations)
     batch_size = int(cfg.train.batch_size)
     num_workers = int(getattr(cfg.train, "num_workers", 0) or 0)
+    val_interval = int(getattr(cfg.train, "val_interval", 1) or 1)
+    if val_interval <= 0:
+        raise ValueError("train.val_interval must be a positive integer")
 
     dataset = RGBDDataset(
         root=resolved_data_root,
@@ -535,13 +554,26 @@ def run_rgbd_cpu_smoke(
         depth_scale=float(cfg.data.depth_scale),
         class_values=list(range(int(cfg.data.class_count))),
     )
+    train_shuffle = bool(getattr(cfg.train, "shuffle", True))
+    # drop_last avoids a trailing size-1 batch that would break BatchNorm and
+    # the LE-SAM batch-size guard; over many epochs the cycling loader still
+    # visits every sample.
+    train_drop_last = bool(getattr(cfg.train, "drop_last", True)) and len(dataset) > batch_size
+    train_generator = torch.Generator()
+    train_generator.manual_seed(seed)
     dataloader = DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=False,
+        shuffle=train_shuffle,
         num_workers=num_workers,
-        drop_last=False,
+        drop_last=train_drop_last,
+        generator=train_generator if train_shuffle else None,
     )
+    batches_per_epoch = len(dataloader)
+    if batches_per_epoch == 0:
+        raise RuntimeError(
+            "train dataloader yields no batches; reduce batch_size or disable drop_last"
+        )
     valid_dataset = RGBDDataset(
         root=resolved_data_root,
         split="valid",
@@ -640,12 +672,15 @@ def run_rgbd_cpu_smoke(
     final_loss = float("nan")
     final_metric: dict[str, Any] = {}
     final_metric_ema: dict[str, Any] = {}
+    raw_metric = float("nan")
+    ema_metric = float("nan")
     optimizer_mode_events: list[dict[str, Any]] = []
+    evaluated_iterations: list[int] = []
 
     iteration = 0
-    for rgb, depth, mask in dataloader:
-        if iteration >= max_iterations:
-            break
+    batch_iterator = _cycle_batches(dataloader)
+    for _ in range(max_iterations):
+        rgb, depth, mask = next(batch_iterator)
         current_iteration = iteration + 1
 
         _apply_optimizer_mode(
@@ -709,77 +744,87 @@ def run_rgbd_cpu_smoke(
         final_loss = float(current_loss.item())
         ema.update()
 
-        _apply_optimizer_mode(optimizer, "eval", optimizer_mode_events, iteration=current_iteration)
-        final_metric, final_metric_ema = _evaluate_split(
-            model,
-            ema,
-            valid_dataloader,
-            device=target_device,
-            num_classes=int(cfg.model.n_classes),
-            ignore_index=int(cfg.data.ignore_value),
-            target_height=int(cfg.data.image_height),
-            target_width=int(cfg.data.image_width),
-            mean=cfg.model.normalization.mean,
-            std=cfg.model.normalization.std,
+        # Validation and checkpointing are expensive (full valid pass + large
+        # checkpoint writes). Run them on val_interval boundaries and always on
+        # the final iteration so best selection sees a fresh metric.
+        should_eval = (current_iteration % val_interval == 0) or (
+            current_iteration == max_iterations
         )
+        if should_eval:
+            evaluated_iterations.append(current_iteration)
+            _apply_optimizer_mode(
+                optimizer, "eval", optimizer_mode_events, iteration=current_iteration
+            )
+            final_metric, final_metric_ema = _evaluate_split(
+                model,
+                ema,
+                valid_dataloader,
+                device=target_device,
+                num_classes=int(cfg.model.n_classes),
+                ignore_index=int(cfg.data.ignore_value),
+                target_height=int(cfg.data.image_height),
+                target_width=int(cfg.data.image_width),
+                mean=cfg.model.normalization.mean,
+                std=cfg.model.normalization.std,
+            )
 
-        raw_metric = float(final_metric["mean_dice"])
-        ema_metric = float(final_metric_ema["mean_dice"])
-        if bool(cfg.checkpoint.save_raw):
-            if should_update_best(raw_best_metric, raw_metric):
-                best_raw_path = best_filename(checkpoints_dir, "raw", metric_name=metric_name)
-                save_best_raw_checkpoint(
-                    best_raw_path,
-                    model=model,
-                    metric_name=metric_name,
-                    metric_value=raw_metric,
-                    iteration=iteration + 1,
-                    in_channels=int(cfg.model.in_channels),
-                    n_classes=int(cfg.model.n_classes),
-                    overwrite=True,
-                )
-                best_raw_checkpoint = best_raw_path
-                raw_best_metric = raw_metric
-                if not best_raw_checkpoint.is_file():
-                    raise RuntimeError(
-                        f"best raw checkpoint missing after save: {best_raw_checkpoint}"
+            raw_metric = float(final_metric["mean_dice"])
+            ema_metric = float(final_metric_ema["mean_dice"])
+            if bool(cfg.checkpoint.save_raw):
+                if should_update_best(raw_best_metric, raw_metric):
+                    best_raw_path = best_filename(checkpoints_dir, "raw", metric_name=metric_name)
+                    save_best_raw_checkpoint(
+                        best_raw_path,
+                        model=model,
+                        metric_name=metric_name,
+                        metric_value=raw_metric,
+                        iteration=iteration + 1,
+                        in_channels=int(cfg.model.in_channels),
+                        n_classes=int(cfg.model.n_classes),
+                        overwrite=True,
                     )
+                    best_raw_checkpoint = best_raw_path
+                    raw_best_metric = raw_metric
+                    if not best_raw_checkpoint.is_file():
+                        raise RuntimeError(
+                            f"best raw checkpoint missing after save: {best_raw_checkpoint}"
+                        )
 
-        if bool(cfg.checkpoint.save_ema):
-            if should_update_best(ema_best_metric, ema_metric):
-                best_ema_path = best_filename(checkpoints_dir, "ema", metric_name=metric_name)
-                save_best_ema_checkpoint(
-                    best_ema_path,
-                    model=model,
-                    ema=ema,
-                    metric_name=metric_name,
-                    metric_value=ema_metric,
-                    iteration=iteration + 1,
-                    in_channels=int(cfg.model.in_channels),
-                    n_classes=int(cfg.model.n_classes),
-                    overwrite=True,
-                )
-                best_ema_checkpoint = best_ema_path
-                ema_best_metric = ema_metric
-                if not best_ema_checkpoint.is_file():
-                    raise RuntimeError(
-                        f"best EMA checkpoint missing after save: {best_ema_checkpoint}"
+            if bool(cfg.checkpoint.save_ema):
+                if should_update_best(ema_best_metric, ema_metric):
+                    best_ema_path = best_filename(checkpoints_dir, "ema", metric_name=metric_name)
+                    save_best_ema_checkpoint(
+                        best_ema_path,
+                        model=model,
+                        ema=ema,
+                        metric_name=metric_name,
+                        metric_value=ema_metric,
+                        iteration=iteration + 1,
+                        in_channels=int(cfg.model.in_channels),
+                        n_classes=int(cfg.model.n_classes),
+                        overwrite=True,
                     )
+                    best_ema_checkpoint = best_ema_path
+                    ema_best_metric = ema_metric
+                    if not best_ema_checkpoint.is_file():
+                        raise RuntimeError(
+                            f"best EMA checkpoint missing after save: {best_ema_checkpoint}"
+                        )
 
-        last_checkpoint_path = checkpoints_dir / "last.pth"
-        save_last_checkpoint(
-            last_checkpoint_path,
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            scaler=scaler,
-            ema=ema,
-            in_channels=int(cfg.model.in_channels),
-            n_classes=int(cfg.model.n_classes),
-            iteration=iteration + 1,
-        )
-        if not last_checkpoint_path.is_file():
-            raise RuntimeError(f"last checkpoint missing after save: {last_checkpoint_path}")
+            last_checkpoint_path = checkpoints_dir / "last.pth"
+            save_last_checkpoint(
+                last_checkpoint_path,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                ema=ema,
+                in_channels=int(cfg.model.in_channels),
+                n_classes=int(cfg.model.n_classes),
+                iteration=iteration + 1,
+            )
+            if not last_checkpoint_path.is_file():
+                raise RuntimeError(f"last checkpoint missing after save: {last_checkpoint_path}")
         iteration += 1
 
     if iteration == 0:
@@ -855,6 +900,15 @@ def run_rgbd_cpu_smoke(
         "exit_code": 0,
         "batch_size": batch_size,
         "num_workers": num_workers,
+        "train_sampling": {
+            "shuffle": train_shuffle,
+            "drop_last": train_drop_last,
+            "batches_per_epoch": batches_per_epoch,
+            "train_samples": len(dataset),
+            "epochs_covered": max_iterations / batches_per_epoch,
+            "val_interval": val_interval,
+            "evaluated_iterations": evaluated_iterations,
+        },
         "optimizer_mode_events": optimizer_mode_events,
         "pretrain_backbone": str(pretrain_backbone) if pretrain_backbone else None,
         "pretrain_report": pretrain_report,
