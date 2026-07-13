@@ -719,6 +719,26 @@ def run_rgbd_cpu_smoke(
             f"missing={len(pretrain_report['missing'])}, skipped={len(pretrain_report['skipped'])})"
         )
 
+    load_from = getattr(cfg.checkpoint, "load_from", None)
+    if load_from:
+        load_path = Path(str(load_from))
+        if not load_path.is_file():
+            raise FileNotFoundError(f"checkpoint.load_from not found: {load_path}")
+        payload = torch.load(load_path, map_location="cpu")
+        state = payload.get("state", payload)
+        if isinstance(state, dict) and "model" in state:
+            state = state["model"]
+        model.load_state_dict(state)
+        print(f"[load_from] loaded full model weights from {load_path}")
+
+    freeze_backbone = bool(getattr(cfg.train, "freeze_backbone", False))
+    if freeze_backbone:
+        frozen = 0
+        for parameter in model.cp.parameters():
+            parameter.requires_grad = False
+            frozen += 1
+        print(f"[freeze] context path frozen ({frozen} tensors); heads remain trainable")
+
     model = model.to(target_device)
     model = model.train()
 
@@ -803,7 +823,7 @@ def run_rgbd_cpu_smoke(
             )
         ).to(target_device)
     optimizer = build_rgbd_optimizer(
-        model.parameters(),
+        [parameter for parameter in model.parameters() if parameter.requires_grad],
         kind=str(cfg.optimizer.name),
         lr=float(cfg.optimizer.lr),
         momentum=float(getattr(cfg.optimizer, "momentum", 0.9)),
@@ -1175,6 +1195,8 @@ def run_rgbd_cpu_smoke(
         "optimizer_mode_events": optimizer_mode_events,
         "pretrain_backbone": str(pretrain_backbone) if pretrain_backbone else None,
         "pretrain_report": pretrain_report,
+        "load_from": str(load_from) if load_from else None,
+        "freeze_backbone": freeze_backbone,
         "depth_head": (
             {
                 "enabled": True,
