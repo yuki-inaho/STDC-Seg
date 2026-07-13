@@ -1,0 +1,38 @@
+name: stdc2_rgbd_geom_refine
+in_channels: 4
+n_classes: 3
+backbone: STDCNet1446
+input_height: ${data.image_height}
+input_width: ${data.image_width}
+normalization:
+  mean: [103.53, 116.28, 123.675, 0.0]
+  std: [57.375, 57.12, 58.395, 1.0]
+  bgr_to_rgb: false
+depth_head:
+  enabled: true
+  loss_weight: 1.0
+  # Standardisation parameters for the regression target, measured on the
+  # train split (foreground-mask valid-depth pixels, meters).
+  # Evidence: runs/rgbd/depth_stats_train.json
+  norm_mean: 0.8525
+  norm_std: 0.2744
+  foreground_only: true
+skeleton_head:
+  enabled: true
+  loss_weight: 1.0
+  depth_loss_weight: 1.0
+  pos_weight: null
+  # Second-difference (curvature) Huber penalty over the dilated skeleton band.
+  curvature_weight: 1.0
+  curvature_delta: 0.01
+  geometry_root: ${oc.env:STDC_RGBD_GEOMETRY_ROOT, null}
+depth_refine:
+  enabled: true
+  stages: 2
+  bins: 17
+  value_range: 0.5
+  growth: 1.6
+  # DFL-style soft-binned cross entropy on each stage's residual distribution.
+  fgl_weight: 0.25
+  # Deep-supervision weights for the per-stage skeleton-depth MAE (last = final).
+  stage_weights: [0.5, 1.0]

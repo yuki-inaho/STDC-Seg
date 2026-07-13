@@ -27,5 +27,19 @@ skeleton_head:
   depth_loss_weight: 1.0
   # null -> automatic negative/positive balancing per batch (clamped).
   pos_weight: null
+  # Second-difference (curvature) Huber penalty over the dilated skeleton band.
+  # 0 disables; delta is in normalised depth units (0.01 ~ 0.27 cm).
+  curvature_weight: 0.0
+  curvature_delta: 0.01
   # Root that mirrors <split>/skeleton and <split>/skeleton_depth GT images.
   geometry_root: ${oc.env:STDC_RGBD_GEOMETRY_ROOT, null}
+depth_refine:
+  enabled: false
+  stages: 2
+  bins: 17
+  value_range: 0.5
+  growth: 1.6
+  # DFL-style soft-binned cross entropy on each stage's residual distribution.
+  fgl_weight: 0.25
+  # Deep-supervision weights for the per-stage skeleton-depth MAE (last = final).
+  stage_weights: [0.5, 1.0]

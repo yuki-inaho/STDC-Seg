@@ -683,6 +683,14 @@ def run_rgbd_cpu_smoke(
             **loader_kwargs,
         )
 
+    depth_refine_cfg = getattr(cfg.model, "depth_refine", None)
+    depth_refine_enabled = bool(depth_refine_cfg is not None and depth_refine_cfg.enabled)
+    if depth_refine_enabled and not (depth_head_enabled and skeleton_head_enabled):
+        raise ValueError(
+            "model.depth_refine.enabled requires both depth_head and skeleton_head enabled"
+        )
+    refine_stages_count = int(depth_refine_cfg.stages) if depth_refine_enabled else 0
+
     model = build_rgbd_model(
         backbone=str(cfg.model.backbone),
         n_classes=int(cfg.model.n_classes),
@@ -690,6 +698,11 @@ def run_rgbd_cpu_smoke(
         use_boundary_8=bool(getattr(cfg.model, "use_boundary_8", True)),
         use_depth_head=depth_head_enabled,
         use_skeleton_head=skeleton_head_enabled,
+        use_depth_refine=depth_refine_enabled,
+        refine_stages=refine_stages_count if depth_refine_enabled else 2,
+        refine_bins=int(depth_refine_cfg.bins) if depth_refine_enabled else 17,
+        refine_value_range=(float(depth_refine_cfg.value_range) if depth_refine_enabled else 0.5),
+        refine_growth=float(depth_refine_cfg.growth) if depth_refine_enabled else 1.6,
     )
     pretrain_report: dict[str, Any] | None = None
     if pretrain_backbone:
@@ -752,6 +765,42 @@ def run_rgbd_cpu_smoke(
         skeleton_depth_criterion = SkeletonDepthL1Loss(
             mean=float(depth_head_cfg.norm_mean),
             std=float(depth_head_cfg.norm_std),
+        ).to(target_device)
+
+    curvature_weight = 0.0
+    curvature_criterion = None
+    if skeleton_head_enabled:
+        curvature_weight = float(getattr(skeleton_head_cfg, "curvature_weight", 0.0) or 0.0)
+        if curvature_weight > 0:
+            from rgbd_seg.losses import DepthCurvatureLoss
+
+            if not depth_head_enabled:
+                raise ValueError(
+                    "skeleton_head.curvature_weight > 0 requires model.depth_head.enabled=true"
+                )
+            curvature_criterion = DepthCurvatureLoss(
+                delta=float(getattr(skeleton_head_cfg, "curvature_delta", 0.01))
+            ).to(target_device)
+
+    refine_fgl_weight = 0.0
+    refine_stage_weights: list[float] = []
+    refine_fgl_criterion = None
+    depth_norm_mean = float(depth_head_cfg.norm_mean) if depth_head_enabled else 0.0
+    depth_norm_std = float(depth_head_cfg.norm_std) if depth_head_enabled else 1.0
+    if depth_refine_enabled:
+        from models.model_stages import build_refine_bin_values
+        from rgbd_seg.losses import BinnedResidualLoss
+
+        refine_fgl_weight = float(depth_refine_cfg.fgl_weight)
+        refine_stage_weights = [float(w) for w in depth_refine_cfg.stage_weights]
+        if len(refine_stage_weights) != refine_stages_count:
+            raise ValueError("depth_refine.stage_weights length must equal depth_refine.stages")
+        refine_fgl_criterion = BinnedResidualLoss(
+            bin_values=build_refine_bin_values(
+                bins=int(depth_refine_cfg.bins),
+                value_range=float(depth_refine_cfg.value_range),
+                growth=float(depth_refine_cfg.growth),
+            )
         ).to(target_device)
     optimizer = build_rgbd_optimizer(
         model.parameters(),
@@ -854,6 +903,13 @@ def run_rgbd_cpu_smoke(
         def _loss_fn() -> torch.Tensor:
             with autocast_ctx:
                 outputs = model(data)
+                refine_outputs: list[tuple[torch.Tensor, torch.Tensor]] = []
+                if depth_refine_enabled:
+                    for _ in range(refine_stages_count):
+                        stage_depth = outputs[-1]
+                        stage_logits = outputs[-2]
+                        refine_outputs.insert(0, (stage_logits, stage_depth))
+                        outputs = outputs[:-2]
                 depth_pred = None
                 skeleton_pred = None
                 if depth_head_enabled:
@@ -862,6 +918,8 @@ def run_rgbd_cpu_smoke(
                 if skeleton_head_enabled:
                     skeleton_pred = outputs[-1]
                     outputs = outputs[:-1]
+                final_depth = refine_outputs[-1][1] if refine_outputs else depth_pred
+
                 loss = compute_rgbd_loss(
                     outputs=outputs,
                     mask=target,
@@ -873,6 +931,11 @@ def run_rgbd_cpu_smoke(
                     loss = loss + depth_loss_weight * depth_criterion(
                         depth_pred, depth_target_meters, target
                     )
+                    if refine_outputs:
+                        # keep the refined output faithful to raw depth as well
+                        loss = loss + depth_loss_weight * depth_criterion(
+                            final_depth, depth_target_meters, target
+                        )
                 if skeleton_head_enabled:
                     loss = loss + skeleton_loss_weight * skeleton_criterion(
                         skeleton_pred, skeleton_target
@@ -880,6 +943,36 @@ def run_rgbd_cpu_smoke(
                     if skeleton_depth_loss_weight > 0:
                         loss = loss + skeleton_depth_loss_weight * skeleton_depth_criterion(
                             depth_pred, skeleton_depth_target
+                        )
+                        # deep supervision over refinement stages
+                        for stage_weight, (_, stage_depth) in zip(
+                            refine_stage_weights, refine_outputs
+                        ):
+                            loss = loss + (
+                                skeleton_depth_loss_weight
+                                * stage_weight
+                                * skeleton_depth_criterion(stage_depth, skeleton_depth_target)
+                            )
+                    if refine_outputs and refine_fgl_weight > 0:
+                        low_size = refine_outputs[0][0].shape[2:]
+                        d0_low = F.interpolate(
+                            depth_pred.detach(),
+                            size=low_size,
+                            mode="bilinear",
+                            align_corners=True,
+                        ).squeeze(1)
+                        sdep_low = F.interpolate(
+                            skeleton_depth_target.unsqueeze(1), size=low_size, mode="nearest"
+                        ).squeeze(1)
+                        support_low = sdep_low > 0
+                        residual_low = (sdep_low - depth_norm_mean) / depth_norm_std - d0_low
+                        for stage_logits, _ in refine_outputs:
+                            loss = loss + refine_fgl_weight * refine_fgl_criterion(
+                                stage_logits, residual_low, support_low
+                            )
+                    if curvature_criterion is not None:
+                        loss = loss + curvature_weight * curvature_criterion(
+                            final_depth, skeleton_target
                         )
                 return loss
 
@@ -1103,9 +1196,24 @@ def run_rgbd_cpu_smoke(
                     if skeleton_head_cfg.pos_weight is not None
                     else None
                 ),
+                "curvature_weight": curvature_weight,
+                "curvature_delta": (float(getattr(skeleton_head_cfg, "curvature_delta", 0.01))),
                 "geometry_root": str(skeleton_head_cfg.geometry_root),
             }
             if skeleton_head_enabled
+            else {"enabled": False}
+        ),
+        "depth_refine": (
+            {
+                "enabled": True,
+                "stages": refine_stages_count,
+                "bins": int(depth_refine_cfg.bins),
+                "value_range": float(depth_refine_cfg.value_range),
+                "growth": float(depth_refine_cfg.growth),
+                "fgl_weight": refine_fgl_weight,
+                "stage_weights": refine_stage_weights,
+            }
+            if depth_refine_enabled
             else {"enabled": False}
         ),
     }

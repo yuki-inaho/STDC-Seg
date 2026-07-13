@@ -17,3 +17,13 @@ depth_head:
   norm_mean: 0.8525
   norm_std: 0.2744
   foreground_only: true
+depth_refine:
+  enabled: false
+  stages: 2
+  bins: 17
+  value_range: 0.5
+  growth: 1.6
+  # DFL-style soft-binned cross entropy on each stage's residual distribution.
+  fgl_weight: 0.25
+  # Deep-supervision weights for the per-stage skeleton-depth MAE (last = final).
+  stage_weights: [0.5, 1.0]

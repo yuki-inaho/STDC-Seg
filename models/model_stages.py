@@ -262,6 +262,92 @@ class FeatureFusionModule(nn.Module):
         return wd_params, nowd_params
 
 
+def build_refine_bin_values(
+    *, bins: int = 17, value_range: float = 0.5, growth: float = 1.6
+) -> torch.Tensor:
+    """Symmetric, non-uniform residual bin values (fine near zero, coarse far).
+
+    Mirrors the FDR weighting-function idea from distribution-refinement
+    detectors: for half-index i in 1..M the magnitude grows geometrically,
+    v_i = range * (growth^i - 1) / (growth^M - 1), so small corrections have a
+    millimetre-scale resolution while the tails still cover large residuals.
+    """
+    if bins < 3 or bins % 2 == 0:
+        raise ValueError("bins must be an odd integer >= 3")
+    if value_range <= 0 or growth <= 1:
+        raise ValueError("value_range must be > 0 and growth > 1")
+    half = (bins - 1) // 2
+    magnitudes = [
+        value_range * (growth**i - 1.0) / (growth**half - 1.0) for i in range(1, half + 1)
+    ]
+    values = [-v for v in reversed(magnitudes)] + [0.0] + magnitudes
+    return torch.tensor(values, dtype=torch.float32)
+
+
+class DepthRefinement(nn.Module):
+    """FDR-style iterative residual refinement for a dense depth prediction.
+
+    Each stage predicts residual LOGITS over a fixed set of non-uniform bin
+    values at the feature resolution; logits accumulate across stages, are
+    softmaxed into a distribution, and the expected bin value is added to the
+    coarse depth. Early stages make coarse corrections, later stages fine ones.
+    """
+
+    def __init__(
+        self,
+        in_chan=256,
+        stages=2,
+        bins=17,
+        value_range=0.5,
+        growth=1.6,
+        mid_chan=64,
+        norm_layer=BatchNorm2d,
+    ):
+        super(DepthRefinement, self).__init__()
+        if stages < 1:
+            raise ValueError("stages must be >= 1")
+        self.register_buffer(
+            "bin_values",
+            build_refine_bin_values(bins=bins, value_range=value_range, growth=growth),
+        )
+        self.blocks = nn.ModuleList(
+            [
+                nn.Sequential(
+                    ConvBNReLU(
+                        in_chan + 2, mid_chan, ks=3, stride=1, padding=1, norm_layer=norm_layer
+                    ),
+                    ConvBNReLU(
+                        mid_chan, mid_chan, ks=3, stride=1, padding=1, norm_layer=norm_layer
+                    ),
+                    nn.Conv2d(mid_chan, bins, kernel_size=1, bias=True),
+                )
+                for _ in range(stages)
+            ]
+        )
+
+    def forward(self, feat, depth_full, skeleton_logit_full):
+        low_size = feat.shape[2:]
+        full_size = depth_full.shape[2:]
+        depth_low = F.interpolate(depth_full, size=low_size, mode="bilinear", align_corners=True)
+        skeleton_low = F.interpolate(
+            skeleton_logit_full, size=low_size, mode="bilinear", align_corners=True
+        )
+
+        logits = feat.new_zeros(feat.shape[0], self.bin_values.numel(), *low_size)
+        previous_low = depth_low
+        stage_outputs = []
+        for block in self.blocks:
+            logits = logits + block(torch.cat([feat, previous_low, skeleton_low], dim=1))
+            probabilities = torch.softmax(logits, dim=1)
+            delta_low = (probabilities * self.bin_values.view(1, -1, 1, 1)).sum(dim=1, keepdim=True)
+            delta_full = F.interpolate(
+                delta_low, size=full_size, mode="bilinear", align_corners=True
+            )
+            stage_outputs.append((depth_full + delta_full, logits))
+            previous_low = depth_low + delta_low
+        return stage_outputs
+
+
 class BiSeNet(nn.Module):
     def __init__(
         self,
@@ -278,6 +364,11 @@ class BiSeNet(nn.Module):
         norm_layer=BatchNorm2d,
         use_depth_head=False,
         use_skeleton_head=False,
+        use_depth_refine=False,
+        refine_stages=2,
+        refine_bins=17,
+        refine_value_range=0.5,
+        refine_growth=1.6,
         *args,
         **kwargs,
     ):
@@ -289,6 +380,9 @@ class BiSeNet(nn.Module):
         self.use_boundary_16 = use_boundary_16
         self.use_depth_head = use_depth_head
         self.use_skeleton_head = use_skeleton_head
+        if use_depth_refine and not (use_depth_head and use_skeleton_head):
+            raise ValueError("use_depth_refine requires use_depth_head and use_skeleton_head")
+        self.use_depth_refine = use_depth_refine
         # self.heat_map = heat_map
         self.cp = ContextPath(
             backbone,
@@ -332,6 +426,15 @@ class BiSeNet(nn.Module):
             self.conv_out_depth = BiSeNetOutput(256, 64, 1, norm_layer=norm_layer)
         if self.use_skeleton_head:
             self.conv_out_skeleton = BiSeNetOutput(256, 64, 1, norm_layer=norm_layer)
+        if self.use_depth_refine:
+            self.depth_refine = DepthRefinement(
+                in_chan=256,
+                stages=refine_stages,
+                bins=refine_bins,
+                value_range=refine_value_range,
+                growth=refine_growth,
+                norm_layer=norm_layer,
+            )
         self.init_weight()
 
     def forward(self, x):
@@ -358,8 +461,12 @@ class BiSeNet(nn.Module):
         feat_out32 = F.interpolate(feat_out32, (H, W), mode="bilinear", align_corners=True)
 
         # Optional geometry outputs. Order contract: the skeleton logit (when
-        # enabled) precedes the depth regression, and depth is always LAST.
+        # enabled) precedes the depth outputs, and the FINAL depth is always
+        # LAST. With refinement the layout is
+        #   (..., skeleton, d0, logits_1, d_1, ..., logits_K, d_K)
+        # where d_K is the refined depth.
         depth_outputs = ()
+        feat_out_skeleton = None
         if self.use_skeleton_head:
             feat_out_skeleton = self.conv_out_skeleton(feat_fuse)
             feat_out_skeleton = F.interpolate(
@@ -372,6 +479,11 @@ class BiSeNet(nn.Module):
                 feat_out_depth, (H, W), mode="bilinear", align_corners=True
             )
             depth_outputs = depth_outputs + (feat_out_depth,)
+            if self.use_depth_refine:
+                for refined_depth, stage_logits in self.depth_refine(
+                    feat_fuse, feat_out_depth, feat_out_skeleton
+                ):
+                    depth_outputs = depth_outputs + (stage_logits, refined_depth)
 
         if self.use_boundary_2 and self.use_boundary_4 and self.use_boundary_8:
             feat_out_sp2 = F.interpolate(feat_out_sp2, (H, W), mode="bilinear", align_corners=True)

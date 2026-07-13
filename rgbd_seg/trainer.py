@@ -26,6 +26,11 @@ def build_rgbd_model(
     use_boundary_8: bool = True,
     use_depth_head: bool = False,
     use_skeleton_head: bool = False,
+    use_depth_refine: bool = False,
+    refine_stages: int = 2,
+    refine_bins: int = 17,
+    refine_value_range: float = 0.5,
+    refine_growth: float = 1.6,
 ) -> nn.Module:
     if n_classes <= 0:
         raise ValueError("n_classes must be a positive integer")
@@ -40,6 +45,11 @@ def build_rgbd_model(
         norm_layer=nn.BatchNorm2d,
         use_depth_head=use_depth_head,
         use_skeleton_head=use_skeleton_head,
+        use_depth_refine=use_depth_refine,
+        refine_stages=refine_stages,
+        refine_bins=refine_bins,
+        refine_value_range=refine_value_range,
+        refine_growth=refine_growth,
     )
 
 

@@ -419,6 +419,115 @@ class SkeletonDepthL1Loss(nn.Module):
         return torch.abs(depth_pred - normalized)[valid].mean()
 
 
+class DepthCurvatureLoss(nn.Module):
+    """Huber penalty on second differences of a depth map over a sparse band.
+
+    Physically smooth elongated structures should have low curvature along
+    their length, so this penalises horizontal/vertical second differences
+    whose full 3-pixel stencil lies inside the (dilated) support band. A pure
+    first-order TV term would instead promote piecewise-constant staircase
+    artefacts, which is the wrong prior here. Huber keeps a bounded gradient at
+    genuine depth discontinuities (crossing structures) while suppressing
+    isolated spikes.
+    """
+
+    def __init__(self, *, delta: float = 0.01, dilate: int = 1) -> None:
+        super().__init__()
+        if delta <= 0:
+            raise ValueError("delta must be positive")
+        if dilate < 0:
+            raise ValueError("dilate must be non-negative")
+        self.delta = float(delta)
+        self.dilate = int(dilate)
+
+    def _huber(self, value: torch.Tensor) -> torch.Tensor:
+        absolute = value.abs()
+        quadratic = 0.5 * value * value / self.delta
+        linear = absolute - 0.5 * self.delta
+        return torch.where(absolute <= self.delta, quadratic, linear)
+
+    def forward(self, depth_pred: torch.Tensor, support: torch.Tensor) -> torch.Tensor:
+        if depth_pred.ndim == 3:
+            depth_pred = depth_pred.unsqueeze(1)
+        if depth_pred.shape[1] != 1:
+            raise ValueError("depth_pred must have a single channel")
+        support = support.to(device=depth_pred.device, dtype=depth_pred.dtype)
+        if support.ndim == 3:
+            support = support.unsqueeze(1)
+        if support.shape[-2:] != depth_pred.shape[-2:]:
+            raise ValueError("support and depth_pred must share spatial shape")
+
+        band = support
+        if self.dilate > 0:
+            kernel = 2 * self.dilate + 1
+            band = F.max_pool2d(band, kernel_size=kernel, stride=1, padding=self.dilate)
+
+        depth = depth_pred
+        d2_h = depth[..., :, :-2] - 2.0 * depth[..., :, 1:-1] + depth[..., :, 2:]
+        m_h = band[..., :, :-2] * band[..., :, 1:-1] * band[..., :, 2:]
+        d2_v = depth[..., :-2, :] - 2.0 * depth[..., 1:-1, :] + depth[..., 2:, :]
+        m_v = band[..., :-2, :] * band[..., 1:-1, :] * band[..., 2:, :]
+
+        weight_sum = m_h.sum() + m_v.sum()
+        if float(weight_sum) <= 0:
+            return depth_pred.sum() * 0.0
+        total = (self._huber(d2_h) * m_h).sum() + (self._huber(d2_v) * m_v).sum()
+        return total / weight_sum
+
+
+class BinnedResidualLoss(nn.Module):
+    """Soft cross-entropy over residual bins (DFL/FGL-style supervision).
+
+    The ground-truth residual is projected onto the two adjacent bin values by
+    linear interpolation and the predicted bin distribution is penalised with
+    the interpolated soft target, restricted to supervised pixels. This is the
+    dense analogue of the fine-grained localisation loss used by
+    distribution-refinement detectors.
+    """
+
+    def __init__(self, *, bin_values: torch.Tensor) -> None:
+        super().__init__()
+        values = torch.as_tensor(bin_values, dtype=torch.float32).flatten()
+        if values.numel() < 2:
+            raise ValueError("bin_values must contain at least two bins")
+        if not bool((values.diff() > 0).all()):
+            raise ValueError("bin_values must be strictly increasing")
+        self.register_buffer("bin_values", values)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        residual_target: torch.Tensor,
+        support: torch.Tensor,
+    ) -> torch.Tensor:
+        if logits.ndim != 4 or logits.shape[1] != self.bin_values.numel():
+            raise ValueError("logits must be (B, num_bins, H, W)")
+        residual_target = residual_target.to(device=logits.device, dtype=logits.dtype)
+        support = support.to(device=logits.device)
+        if residual_target.shape[-2:] != logits.shape[-2:]:
+            raise ValueError("residual_target and logits must share spatial shape")
+
+        support_mask = support.bool()
+        if support_mask.ndim == 4:
+            support_mask = support_mask.squeeze(1)
+        if not bool(support_mask.any()):
+            return logits.sum() * 0.0
+
+        bins = self.bin_values.to(dtype=logits.dtype)
+        clamped = residual_target.clamp(min=float(bins[0]), max=float(bins[-1]))
+        upper = torch.bucketize(clamped, bins).clamp(min=1, max=bins.numel() - 1)
+        lower = upper - 1
+        span = (bins[upper] - bins[lower]).clamp(min=1e-8)
+        weight_upper = ((clamped - bins[lower]) / span).clamp(0.0, 1.0)
+        weight_lower = 1.0 - weight_upper
+
+        log_probs = F.log_softmax(logits, dim=1)
+        log_lower = log_probs.gather(1, lower.unsqueeze(1)).squeeze(1)
+        log_upper = log_probs.gather(1, upper.unsqueeze(1)).squeeze(1)
+        loss = -(weight_lower * log_lower + weight_upper * log_upper)
+        return loss[support_mask].mean()
+
+
 __all__ = [
     "OhemCELoss",
     "WeightedOhemCELoss",
@@ -426,6 +535,8 @@ __all__ = [
     "MaskedDepthL1Loss",
     "SkeletonBCEDiceLoss",
     "SkeletonDepthL1Loss",
+    "DepthCurvatureLoss",
+    "BinnedResidualLoss",
     "dice_loss_func",
     "AuxiliaryLoss",
 ]
