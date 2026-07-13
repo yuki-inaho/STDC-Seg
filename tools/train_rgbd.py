@@ -475,6 +475,7 @@ def run_rgbd_cpu_smoke(
     run_dir: str | Path | None = None,
     device: str | torch.device = "cpu",
     precision: str = "fp32",
+    pretrain_backbone: str | Path | None = None,
 ) -> dict[str, Any]:
     compose_overrides = list(overrides or [])
     if data_root is not None:
@@ -562,6 +563,21 @@ def run_rgbd_cpu_smoke(
         in_channels=int(cfg.model.in_channels),
         use_boundary_8=bool(getattr(cfg.model, "use_boundary_8", True)),
     )
+    pretrain_report: dict[str, Any] | None = None
+    if pretrain_backbone:
+        from rgbd_seg.pretrained import load_pretrained_backbone
+
+        pretrain_report = load_pretrained_backbone(
+            model,
+            pretrain_backbone,
+            in_channels=int(cfg.model.in_channels),
+        )
+        print(
+            f"[pretrain] loaded {pretrain_report['loaded']} tensors from {pretrain_backbone} "
+            f"(first_conv_adapted={pretrain_report['first_conv_adapted']}, "
+            f"missing={len(pretrain_report['missing'])}, skipped={len(pretrain_report['skipped'])})"
+        )
+
     model = model.to(target_device)
     model = model.train()
 
@@ -579,6 +595,9 @@ def run_rgbd_cpu_smoke(
         base_optimizer=str(getattr(cfg.optimizer, "base_optimizer", "AdamW")),
         sigma=float(getattr(cfg.optimizer, "sigma", 0.05)),
         adaptive=bool(getattr(cfg.optimizer, "adaptive", False)),
+        adam_lr=float(getattr(cfg.optimizer, "adam_lr", 0.00025)),
+        adam_weight_decay=float(getattr(cfg.optimizer, "adam_weight_decay", 0.01)),
+        schedule_momentum=float(getattr(cfg.optimizer, "schedule_momentum", 0.9)),
     )
 
     ema = ExponentialMovingAverage(
@@ -804,6 +823,8 @@ def run_rgbd_cpu_smoke(
         "batch_size": batch_size,
         "num_workers": num_workers,
         "optimizer_mode_events": optimizer_mode_events,
+        "pretrain_backbone": str(pretrain_backbone) if pretrain_backbone else None,
+        "pretrain_report": pretrain_report,
     }
 
     run_manifest_path = manifest_dir / "run_manifest.json"
@@ -873,6 +894,11 @@ def main() -> int:
     )
     parser.add_argument("--manifest", default=None, help="Manifest path")
     parser.add_argument(
+        "--pretrain",
+        default=None,
+        help="Path to ImageNet STDCNet backbone checkpoint (non-strict, depth channel zero-init)",
+    )
+    parser.add_argument(
         "--run-dir",
         default=None,
         help="Override run directory (defaults to hydra.run.dir resolved form config)",
@@ -909,6 +935,7 @@ def main() -> int:
             run_dir=output_run_dir,
             device=resolved_device,
             precision=resolved_precision,
+            pretrain_backbone=_strip_assignment(args.pretrain, "pretrain"),
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

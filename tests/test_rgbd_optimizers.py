@@ -6,6 +6,7 @@ import pytest
 
 from rgbd_seg.optim import (
     build_mixed_optimizer,
+    build_muon_schedulefree_optimizer,
     build_schedulefree_optimizer,
     partition_optimizer_parameters,
 )
@@ -76,6 +77,60 @@ def test_sparse_gradient_raises_explicit_error() -> None:
 
     with pytest.raises(ValueError, match="sparse gradients are not supported"):
         optimizer.step()
+
+
+def test_muon_schedulefree_builds_single_base_with_muon_and_adam_groups() -> None:
+    model = _PartitionFixtureModel()
+    optimizer = build_muon_schedulefree_optimizer(
+        model.parameters(),
+        lr=0.005,
+        momentum=0.95,
+        weight_decay=0.01,
+        adam_lr=0.00025,
+        adam_weight_decay=0.01,
+        schedule_momentum=0.9,
+    )
+
+    from schedulefree import ScheduleFreeWrapper
+
+    from rgbd_seg.optim import AutoMuonWithAuxAdam
+
+    assert isinstance(optimizer, ScheduleFreeWrapper)
+    assert isinstance(optimizer.base, AutoMuonWithAuxAdam)
+
+    muon_groups = [group for group in optimizer.base.param_groups if group["use_muon"]]
+    adam_groups = [group for group in optimizer.base.param_groups if not group["use_muon"]]
+    assert len(muon_groups) == 1 and len(adam_groups) == 1
+    assert muon_groups[0]["lr"] == 0.005
+    assert muon_groups[0]["momentum"] == 0.95
+    assert adam_groups[0]["lr"] == 0.00025
+    assert all(param.ndim in (2, 4) for param in muon_groups[0]["params"])
+    assert all(param.ndim not in (2, 4) for param in adam_groups[0]["params"])
+
+
+def test_muon_schedulefree_step_updates_parameters_in_train_mode() -> None:
+    model = _PartitionFixtureModel()
+    optimizer = build_muon_schedulefree_optimizer(model.parameters(), lr=0.005)
+
+    with pytest.raises(
+        Exception,
+        match="Optimizer was not in train mode when step is called.",
+    ):
+        optimizer.step()
+
+    inputs = torch.randn(2, 3, 8, 8)
+    _, logits = model(inputs)
+    loss = torch.nn.functional.mse_loss(logits, torch.zeros_like(logits))
+    loss.backward()
+
+    before = [parameter.detach().clone() for parameter in model.parameters()]
+    optimizer.train()
+    optimizer.step()
+    optimizer.eval()
+
+    assert any(
+        not torch.equal(before[i], parameter) for i, parameter in enumerate(model.parameters())
+    )
 
 
 def test_schedulefree_wrapper_forwards_train_eval() -> None:

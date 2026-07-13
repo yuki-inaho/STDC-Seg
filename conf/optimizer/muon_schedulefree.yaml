@@ -1,0 +1,8 @@
+name: muon_schedulefree
+type: muon_schedulefree
+lr: 0.005
+momentum: 0.95
+weight_decay: 0.01
+adam_lr: 0.00025
+adam_weight_decay: 0.01
+schedule_momentum: 0.9

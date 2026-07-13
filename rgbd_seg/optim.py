@@ -292,6 +292,168 @@ def build_schedulefree_optimizer(
     )
 
 
+class AutoMuonWithAuxAdam(Optimizer):
+    """Schedule-free-safe Muon optimizer with AdamW-style auxiliary updates.
+
+    Port of the source AutoMuonWithAuxAdam adapter: it reuses the official
+    muon update functions but initialises per-parameter state by key
+    membership instead of ``len(state) == 0``, because ScheduleFreeWrapper
+    stores its own ``z`` entry in the base optimizer state before the first
+    step runs.
+    """
+
+    def __init__(self, param_groups: list[dict[str, Any]]) -> None:
+        for group in param_groups:
+            if "use_muon" not in group:
+                raise ValueError("each param group must set use_muon")
+        super().__init__(param_groups, dict())
+
+    @torch.no_grad()
+    def step(self, closure=None):  # type: ignore[override]
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            if group["use_muon"]:
+                self._step_muon_group(group)
+            else:
+                self._step_adam_group(group)
+        return loss
+
+    def _step_muon_group(self, group: dict[str, Any]) -> None:
+        from muon import muon_update
+
+        lr = group["lr"]
+        weight_decay = group["weight_decay"]
+        for param in group["params"]:
+            if param.grad is None:
+                continue
+            if param.grad.is_sparse:
+                raise ValueError(
+                    "sparse gradients are not supported by the configured optimizer factories"
+                )
+            state = self.state[param]
+            if "momentum_buffer" not in state:
+                state["momentum_buffer"] = torch.zeros_like(param)
+            update = muon_update(
+                param.grad,
+                state["momentum_buffer"],
+                beta=group["momentum"],
+                ns_steps=group["ns_steps"],
+                nesterov=group["nesterov"],
+            )
+            if weight_decay:
+                param.mul_(1 - lr * weight_decay)
+            param.add_(update.reshape_as(param), alpha=-lr)
+
+    def _step_adam_group(self, group: dict[str, Any]) -> None:
+        from muon import adam_update
+
+        lr = group["lr"]
+        weight_decay = group["weight_decay"]
+        for param in group["params"]:
+            if param.grad is None:
+                continue
+            if param.grad.is_sparse:
+                raise ValueError(
+                    "sparse gradients are not supported by the configured optimizer factories"
+                )
+            state = self.state[param]
+            if "step" not in state:
+                state["step"] = 0
+                state["exp_avg"] = torch.zeros_like(param)
+                state["exp_avg_sq"] = torch.zeros_like(param)
+            state["step"] += 1
+            update = adam_update(
+                param.grad,
+                state["exp_avg"],
+                state["exp_avg_sq"],
+                state["step"],
+                group["betas"],
+                group["eps"],
+            )
+            if weight_decay:
+                param.mul_(1 - lr * weight_decay)
+            param.add_(update, alpha=-lr)
+
+
+def build_muon_schedulefree_optimizer(
+    parameters: Iterable[torch.nn.Parameter],
+    *,
+    lr: float = 0.005,
+    momentum: float = 0.95,
+    weight_decay: float = 0.01,
+    nesterov: bool = True,
+    ns_steps: int = 5,
+    adam_lr: float = 0.00025,
+    adam_betas: tuple[float, float] = (0.9, 0.95),
+    adam_eps: float = 1e-10,
+    adam_weight_decay: float | None = None,
+    schedule_momentum: float = 0.9,
+    weight_decay_at_y: float = 0.0,
+    weight_lr_power: float = 2.0,
+    r: float = 0.0,
+) -> ScheduleFreeWrapper:
+    """Schedule-free wrapper around a single Muon+AuxAdam base optimizer.
+
+    Mirrors the source AutoMuonScheduleFreeOptimizer recipe: 2-D/4-D tensors
+    get Muon updates, the remaining tensors get AdamW-style auxiliary updates,
+    and the whole base optimizer is wrapped by ScheduleFreeWrapper. Unlike
+    ``build_mixed_optimizer`` this uses a single base optimizer instance,
+    which is what the schedule-free wrapper requires.
+    """
+    buckets = partition_optimizer_parameters(parameters)
+    if not buckets.muon and not buckets.adamw:
+        raise ValueError("No parameters provided to optimizer factory")
+
+    try:
+        from muon import adam_update, muon_update  # noqa: F401
+    except Exception as exc:
+        raise RuntimeError(
+            "Muon optimizer is unavailable; Muon cannot be silently replaced by AdamW."
+            " Install muon-optimizer or set optimizer config to exclude Muon path."
+        ) from exc
+
+    if adam_weight_decay is None:
+        adam_weight_decay = weight_decay
+
+    param_groups: list[dict[str, Any]] = []
+    if buckets.muon:
+        param_groups.append(
+            dict(
+                params=buckets.muon,
+                use_muon=True,
+                lr=lr,
+                momentum=momentum,
+                weight_decay=weight_decay,
+                nesterov=nesterov,
+                ns_steps=ns_steps,
+            )
+        )
+    if buckets.adamw:
+        param_groups.append(
+            dict(
+                params=buckets.adamw,
+                use_muon=False,
+                lr=adam_lr,
+                betas=adam_betas,
+                eps=adam_eps,
+                weight_decay=adam_weight_decay,
+            )
+        )
+
+    base = AutoMuonWithAuxAdam(param_groups)
+    return ScheduleFreeWrapper(
+        base,
+        momentum=schedule_momentum,
+        weight_decay_at_y=weight_decay_at_y,
+        weight_lr_power=weight_lr_power,
+        r=r,
+    )
+
+
 class LeSamOptimizer:
     """Lightweight two-step optimizer wrapper for LE-SAM style updates."""
 

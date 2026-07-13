@@ -13,6 +13,7 @@ from .optim import (
     LeSamOptimizer,
     build_lesam_optimizer,
     build_mixed_optimizer,
+    build_muon_schedulefree_optimizer,
     build_schedulefree_optimizer,
 )
 
@@ -54,6 +55,9 @@ def build_rgbd_optimizer(
     base_optimizer: str = "AdamW",
     sigma: float = 0.05,
     adaptive: bool = False,
+    adam_lr: float = 0.00025,
+    adam_weight_decay: float | None = None,
+    schedule_momentum: float = 0.9,
 ) -> object:
     """Build a training optimizer from canonical configs."""
     kind = kind.lower()
@@ -71,6 +75,17 @@ def build_rgbd_optimizer(
             lr=lr,
             momentum=momentum,
             weight_decay=weight_decay,
+        )
+
+    if kind == "muon_schedulefree":
+        return build_muon_schedulefree_optimizer(
+            parameters,
+            lr=lr,
+            momentum=momentum,
+            weight_decay=weight_decay,
+            adam_lr=adam_lr,
+            adam_weight_decay=adam_weight_decay,
+            schedule_momentum=schedule_momentum,
         )
 
     if kind == "schedulefree":
