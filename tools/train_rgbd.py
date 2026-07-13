@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
 import random
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Sequence
@@ -145,10 +147,11 @@ def _resolve_scaler(
     precision: str,
     *,
     device: torch.device,
-) -> torch.amp.GradScaler | None:
+) -> "torch.cuda.amp.GradScaler | None":
     if precision != "fp16" or device.type != "cuda":
         return None
-    return torch.amp.GradScaler(device_type="cuda")
+    # torch 2.1 exposes the AMP scaler under torch.cuda.amp only.
+    return torch.cuda.amp.GradScaler()
 
 
 def _autocast_context(
@@ -468,6 +471,57 @@ def _build_manifest(
     return destination
 
 
+class _PhaseTimer:
+    """Wall-clock accumulator for coarse training-loop phases.
+
+    When enabled on CUDA it synchronises around each measured block so GPU
+    work is attributed to the phase that launched it; when disabled every
+    call is a no-op with zero overhead.
+    """
+
+    def __init__(self, *, device: torch.device, enabled: bool) -> None:
+        self.enabled = bool(enabled)
+        self._sync = self.enabled and device.type == "cuda"
+        self.totals: dict[str, float] = {}
+        self.counts: dict[str, int] = {}
+
+    @contextlib.contextmanager
+    def measure(self, phase: str):
+        if not self.enabled:
+            yield
+            return
+        if self._sync:
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            if self._sync:
+                torch.cuda.synchronize()
+            elapsed = time.perf_counter() - start
+            self.totals[phase] = self.totals.get(phase, 0.0) + elapsed
+            self.counts[phase] = self.counts.get(phase, 0) + 1
+
+    def summary(self) -> dict[str, Any] | None:
+        if not self.enabled or not self.totals:
+            return None
+        grand_total = sum(self.totals.values())
+        return {
+            "total_measured_sec": round(grand_total, 3),
+            "phases": {
+                phase: {
+                    "total_sec": round(total, 3),
+                    "count": self.counts[phase],
+                    "mean_ms": round(1000.0 * total / max(1, self.counts[phase]), 2),
+                    "share": round(total / grand_total, 4) if grand_total > 0 else 0.0,
+                }
+                for phase, total in sorted(
+                    self.totals.items(), key=lambda item: item[1], reverse=True
+                )
+            },
+        }
+
+
 def _cycle_batches(dataloader: DataLoader[Any]) -> Any:
     """Yield batches indefinitely, reshuffling on every epoch boundary.
 
@@ -512,12 +566,15 @@ def run_rgbd_cpu_smoke(
     resolved_precision, _ = _resolve_precision(precision, device=target_device)
     scaler = _resolve_scaler(resolved_precision, device=target_device)
 
+    # cudnn.benchmark trades bitwise reproducibility for faster convolution
+    # algorithm selection; keep the deterministic default unless requested.
+    cudnn_benchmark = bool(getattr(cfg.train, "cudnn_benchmark", False))
     if target_device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
         torch.cuda.set_device(target_device)
         if torch.backends.cudnn.is_available():
-            torch.backends.cudnn.deterministic = True
-            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.deterministic = not cudnn_benchmark
+            torch.backends.cudnn.benchmark = cudnn_benchmark
 
     output_run_dir = _resolve_run_directory(cfg, Path(run_dir) if run_dir is not None else None)
     logs_dir = output_run_dir / "logs"
@@ -562,13 +619,22 @@ def run_rgbd_cpu_smoke(
     train_drop_last = bool(getattr(cfg.train, "drop_last", True)) and len(dataset) > batch_size
     train_generator = torch.Generator()
     train_generator.manual_seed(seed)
+    # persistent workers avoid a worker-pool respawn on every epoch boundary of
+    # the cycling loader; pinned memory speeds up host-to-device copies.
+    pin_memory = bool(getattr(cfg.train, "pin_memory", True)) and target_device.type == "cuda"
+    persistent_workers = bool(getattr(cfg.train, "persistent_workers", True)) and num_workers > 0
+    loader_kwargs: dict[str, Any] = {
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+        "persistent_workers": persistent_workers,
+    }
     dataloader = DataLoader(
         dataset,
         batch_size=batch_size,
         shuffle=train_shuffle,
-        num_workers=num_workers,
         drop_last=train_drop_last,
         generator=train_generator if train_shuffle else None,
+        **loader_kwargs,
     )
     batches_per_epoch = len(dataloader)
     if batches_per_epoch == 0:
@@ -586,8 +652,8 @@ def run_rgbd_cpu_smoke(
         valid_dataset,
         batch_size=batch_size,
         shuffle=False,
-        num_workers=num_workers,
         drop_last=False,
+        **loader_kwargs,
     )
 
     depth_head_cfg = getattr(cfg.model, "depth_head", None)
@@ -612,9 +678,9 @@ def run_rgbd_cpu_smoke(
             dataset,
             batch_size=batch_size,
             shuffle=train_shuffle,
-            num_workers=num_workers,
             drop_last=train_drop_last,
             generator=train_generator if train_shuffle else None,
+            **loader_kwargs,
         )
 
     model = build_rgbd_model(
@@ -725,10 +791,13 @@ def run_rgbd_cpu_smoke(
     optimizer_mode_events: list[dict[str, Any]] = []
     evaluated_iterations: list[int] = []
 
+    profiler = _PhaseTimer(device=target_device, enabled=bool(getattr(cfg.train, "profile", False)))
+
     iteration = 0
     batch_iterator = _cycle_batches(dataloader)
     for _ in range(max_iterations):
-        batch = next(batch_iterator)
+        with profiler.measure("data_wait"):
+            batch = next(batch_iterator)
         if skeleton_head_enabled:
             rgb, depth, mask, skeleton_gt, skeleton_depth_gt = batch
         else:
@@ -739,16 +808,17 @@ def run_rgbd_cpu_smoke(
             optimizer, "train", optimizer_mode_events, iteration=current_iteration
         )
 
-        data, target = prepare_rgbd_batch(
-            rgb=rgb,
-            depth=depth,
-            mask=mask,
-            target_height=int(cfg.data.image_height),
-            target_width=int(cfg.data.image_width),
-            mean=cfg.model.normalization.mean,
-            std=cfg.model.normalization.std,
-            device=target_device,
-        )
+        with profiler.measure("h2d_prep"):
+            data, target = prepare_rgbd_batch(
+                rgb=rgb,
+                depth=depth,
+                mask=mask,
+                target_height=int(cfg.data.image_height),
+                target_width=int(cfg.data.image_width),
+                mean=cfg.model.normalization.mean,
+                std=cfg.model.normalization.std,
+                device=target_device,
+            )
 
         autocast_ctx = _autocast_context(resolved_precision, device=target_device)
 
@@ -759,26 +829,27 @@ def run_rgbd_cpu_smoke(
         skeleton_target = None
         skeleton_depth_target = None
         if skeleton_head_enabled:
-            target_hw = (int(cfg.data.image_height), int(cfg.data.image_width))
-            skeleton_target = torch.as_tensor(
-                skeleton_gt, dtype=torch.float32, device=target_device
-            )
-            skeleton_depth_target = torch.as_tensor(
-                skeleton_depth_gt, dtype=torch.float32, device=target_device
-            )
-            if skeleton_target.ndim == 2:
-                skeleton_target = skeleton_target.unsqueeze(0)
-            if skeleton_depth_target.ndim == 2:
-                skeleton_depth_target = skeleton_depth_target.unsqueeze(0)
-            if skeleton_target.shape[-2:] != target_hw:
-                skeleton_target = (
-                    F.interpolate(skeleton_target.unsqueeze(1), size=target_hw, mode="nearest")
-                    .squeeze(1)
-                    .clamp(0.0, 1.0)
+            with profiler.measure("h2d_prep"):
+                target_hw = (int(cfg.data.image_height), int(cfg.data.image_width))
+                skeleton_target = torch.as_tensor(
+                    skeleton_gt, dtype=torch.float32, device=target_device
                 )
-                skeleton_depth_target = F.interpolate(
-                    skeleton_depth_target.unsqueeze(1), size=target_hw, mode="nearest"
-                ).squeeze(1)
+                skeleton_depth_target = torch.as_tensor(
+                    skeleton_depth_gt, dtype=torch.float32, device=target_device
+                )
+                if skeleton_target.ndim == 2:
+                    skeleton_target = skeleton_target.unsqueeze(0)
+                if skeleton_depth_target.ndim == 2:
+                    skeleton_depth_target = skeleton_depth_target.unsqueeze(0)
+                if skeleton_target.shape[-2:] != target_hw:
+                    skeleton_target = (
+                        F.interpolate(skeleton_target.unsqueeze(1), size=target_hw, mode="nearest")
+                        .squeeze(1)
+                        .clamp(0.0, 1.0)
+                    )
+                    skeleton_depth_target = F.interpolate(
+                        skeleton_depth_target.unsqueeze(1), size=target_hw, mode="nearest"
+                    ).squeeze(1)
 
         def _loss_fn() -> torch.Tensor:
             with autocast_ctx:
@@ -812,26 +883,28 @@ def run_rgbd_cpu_smoke(
                         )
                 return loss
 
-        if isinstance(optimizer, LeSamOptimizer):
-            first_loss, second_loss = run_lesam_step(
-                _loss_fn,
-                optimizer=optimizer,
-                scaler=scaler,
-                model=model,
-                batch_size=batch_size,
-            )
-            current_loss = first_loss + second_loss
-        else:
-            optimizer.zero_grad(set_to_none=True)
-            current_loss = _loss_fn()
-            scaler.scale(current_loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
+        with profiler.measure("compute"):
+            if isinstance(optimizer, LeSamOptimizer):
+                first_loss, second_loss = run_lesam_step(
+                    _loss_fn,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    model=model,
+                    batch_size=batch_size,
+                )
+                current_loss = first_loss + second_loss
+            else:
+                optimizer.zero_grad(set_to_none=True)
+                current_loss = _loss_fn()
+                scaler.scale(current_loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
 
         if not torch.isfinite(current_loss).all():
             raise ValueError("loss is not finite")
         final_loss = float(current_loss.item())
-        ema.update()
+        with profiler.measure("ema_update"):
+            ema.update()
 
         # Validation and checkpointing are expensive (full valid pass + large
         # checkpoint writes). Run them on val_interval boundaries and always on
@@ -844,34 +917,36 @@ def run_rgbd_cpu_smoke(
             _apply_optimizer_mode(
                 optimizer, "eval", optimizer_mode_events, iteration=current_iteration
             )
-            final_metric, final_metric_ema = _evaluate_split(
-                model,
-                ema,
-                valid_dataloader,
-                device=target_device,
-                num_classes=int(cfg.model.n_classes),
-                ignore_index=int(cfg.data.ignore_value),
-                target_height=int(cfg.data.image_height),
-                target_width=int(cfg.data.image_width),
-                mean=cfg.model.normalization.mean,
-                std=cfg.model.normalization.std,
-            )
+            with profiler.measure("validation"):
+                final_metric, final_metric_ema = _evaluate_split(
+                    model,
+                    ema,
+                    valid_dataloader,
+                    device=target_device,
+                    num_classes=int(cfg.model.n_classes),
+                    ignore_index=int(cfg.data.ignore_value),
+                    target_height=int(cfg.data.image_height),
+                    target_width=int(cfg.data.image_width),
+                    mean=cfg.model.normalization.mean,
+                    std=cfg.model.normalization.std,
+                )
 
             raw_metric = float(final_metric["mean_dice"])
             ema_metric = float(final_metric_ema["mean_dice"])
             if bool(cfg.checkpoint.save_raw):
                 if should_update_best(raw_best_metric, raw_metric):
                     best_raw_path = best_filename(checkpoints_dir, "raw", metric_name=metric_name)
-                    save_best_raw_checkpoint(
-                        best_raw_path,
-                        model=model,
-                        metric_name=metric_name,
-                        metric_value=raw_metric,
-                        iteration=iteration + 1,
-                        in_channels=int(cfg.model.in_channels),
-                        n_classes=int(cfg.model.n_classes),
-                        overwrite=True,
-                    )
+                    with profiler.measure("checkpoint_io"):
+                        save_best_raw_checkpoint(
+                            best_raw_path,
+                            model=model,
+                            metric_name=metric_name,
+                            metric_value=raw_metric,
+                            iteration=iteration + 1,
+                            in_channels=int(cfg.model.in_channels),
+                            n_classes=int(cfg.model.n_classes),
+                            overwrite=True,
+                        )
                     best_raw_checkpoint = best_raw_path
                     raw_best_metric = raw_metric
                     if not best_raw_checkpoint.is_file():
@@ -882,17 +957,18 @@ def run_rgbd_cpu_smoke(
             if bool(cfg.checkpoint.save_ema):
                 if should_update_best(ema_best_metric, ema_metric):
                     best_ema_path = best_filename(checkpoints_dir, "ema", metric_name=metric_name)
-                    save_best_ema_checkpoint(
-                        best_ema_path,
-                        model=model,
-                        ema=ema,
-                        metric_name=metric_name,
-                        metric_value=ema_metric,
-                        iteration=iteration + 1,
-                        in_channels=int(cfg.model.in_channels),
-                        n_classes=int(cfg.model.n_classes),
-                        overwrite=True,
-                    )
+                    with profiler.measure("checkpoint_io"):
+                        save_best_ema_checkpoint(
+                            best_ema_path,
+                            model=model,
+                            ema=ema,
+                            metric_name=metric_name,
+                            metric_value=ema_metric,
+                            iteration=iteration + 1,
+                            in_channels=int(cfg.model.in_channels),
+                            n_classes=int(cfg.model.n_classes),
+                            overwrite=True,
+                        )
                     best_ema_checkpoint = best_ema_path
                     ema_best_metric = ema_metric
                     if not best_ema_checkpoint.is_file():
@@ -901,17 +977,18 @@ def run_rgbd_cpu_smoke(
                         )
 
             last_checkpoint_path = checkpoints_dir / "last.pth"
-            save_last_checkpoint(
-                last_checkpoint_path,
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                scaler=scaler,
-                ema=ema,
-                in_channels=int(cfg.model.in_channels),
-                n_classes=int(cfg.model.n_classes),
-                iteration=iteration + 1,
-            )
+            with profiler.measure("checkpoint_io"):
+                save_last_checkpoint(
+                    last_checkpoint_path,
+                    model=model,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    scaler=scaler,
+                    ema=ema,
+                    in_channels=int(cfg.model.in_channels),
+                    n_classes=int(cfg.model.n_classes),
+                    iteration=iteration + 1,
+                )
             if not last_checkpoint_path.is_file():
                 raise RuntimeError(f"last checkpoint missing after save: {last_checkpoint_path}")
         iteration += 1
@@ -997,7 +1074,11 @@ def run_rgbd_cpu_smoke(
             "epochs_covered": max_iterations / batches_per_epoch,
             "val_interval": val_interval,
             "evaluated_iterations": evaluated_iterations,
+            "pin_memory": pin_memory,
+            "persistent_workers": persistent_workers,
+            "cudnn_benchmark": cudnn_benchmark,
         },
+        "profile": profiler.summary(),
         "optimizer_mode_events": optimizer_mode_events,
         "pretrain_backbone": str(pretrain_backbone) if pretrain_backbone else None,
         "pretrain_report": pretrain_report,

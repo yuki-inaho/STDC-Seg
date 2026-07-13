@@ -4,4 +4,8 @@ batch_size: 1
 val_interval: 1
 shuffle: true
 drop_last: true
+pin_memory: true
+persistent_workers: true
+cudnn_benchmark: false
+profile: false
 output_root: ${oc.env:STDC_RGBD_OUTPUT_ROOT, work_dirs}
