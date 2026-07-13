@@ -24,6 +24,7 @@ def build_rgbd_model(
     n_classes: int = 3,
     in_channels: int = 4,
     use_boundary_8: bool = True,
+    use_depth_head: bool = False,
 ) -> nn.Module:
     if n_classes <= 0:
         raise ValueError("n_classes must be a positive integer")
@@ -36,6 +37,7 @@ def build_rgbd_model(
         in_channels=in_channels,
         use_boundary_8=use_boundary_8,
         norm_layer=nn.BatchNorm2d,
+        use_depth_head=use_depth_head,
     )
 
 

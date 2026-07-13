@@ -276,6 +276,7 @@ class BiSeNet(nn.Module):
         heat_map=False,
         in_channels=3,
         norm_layer=BatchNorm2d,
+        use_depth_head=False,
         *args,
         **kwargs,
     ):
@@ -285,6 +286,7 @@ class BiSeNet(nn.Module):
         self.use_boundary_4 = use_boundary_4
         self.use_boundary_8 = use_boundary_8
         self.use_boundary_16 = use_boundary_16
+        self.use_depth_head = use_depth_head
         # self.heat_map = heat_map
         self.cp = ContextPath(
             backbone,
@@ -324,6 +326,8 @@ class BiSeNet(nn.Module):
         self.conv_out_sp8 = BiSeNetOutput(sp8_inplanes, 64, 1, norm_layer=norm_layer)
         self.conv_out_sp4 = BiSeNetOutput(sp4_inplanes, 64, 1, norm_layer=norm_layer)
         self.conv_out_sp2 = BiSeNetOutput(sp2_inplanes, 64, 1, norm_layer=norm_layer)
+        if self.use_depth_head:
+            self.conv_out_depth = BiSeNetOutput(256, 64, 1, norm_layer=norm_layer)
         self.init_weight()
 
     def forward(self, x):
@@ -349,23 +353,39 @@ class BiSeNet(nn.Module):
         feat_out16 = F.interpolate(feat_out16, (H, W), mode="bilinear", align_corners=True)
         feat_out32 = F.interpolate(feat_out32, (H, W), mode="bilinear", align_corners=True)
 
+        # Optional depth-regression output, always appended as the LAST element.
+        depth_outputs = ()
+        if self.use_depth_head:
+            feat_out_depth = self.conv_out_depth(feat_fuse)
+            feat_out_depth = F.interpolate(
+                feat_out_depth, (H, W), mode="bilinear", align_corners=True
+            )
+            depth_outputs = (feat_out_depth,)
+
         if self.use_boundary_2 and self.use_boundary_4 and self.use_boundary_8:
             feat_out_sp2 = F.interpolate(feat_out_sp2, (H, W), mode="bilinear", align_corners=True)
             feat_out_sp4 = F.interpolate(feat_out_sp4, (H, W), mode="bilinear", align_corners=True)
             feat_out_sp8 = F.interpolate(feat_out_sp8, (H, W), mode="bilinear", align_corners=True)
-            return feat_out, feat_out16, feat_out32, feat_out_sp2, feat_out_sp4, feat_out_sp8
+            return (
+                feat_out,
+                feat_out16,
+                feat_out32,
+                feat_out_sp2,
+                feat_out_sp4,
+                feat_out_sp8,
+            ) + depth_outputs
 
         if (not self.use_boundary_2) and self.use_boundary_4 and self.use_boundary_8:
             feat_out_sp4 = F.interpolate(feat_out_sp4, (H, W), mode="bilinear", align_corners=True)
             feat_out_sp8 = F.interpolate(feat_out_sp8, (H, W), mode="bilinear", align_corners=True)
-            return feat_out, feat_out16, feat_out32, feat_out_sp4, feat_out_sp8
+            return (feat_out, feat_out16, feat_out32, feat_out_sp4, feat_out_sp8) + depth_outputs
 
         if (not self.use_boundary_2) and (not self.use_boundary_4) and self.use_boundary_8:
             feat_out_sp8 = F.interpolate(feat_out_sp8, (H, W), mode="bilinear", align_corners=True)
-            return feat_out, feat_out16, feat_out32, feat_out_sp8
+            return (feat_out, feat_out16, feat_out32, feat_out_sp8) + depth_outputs
 
         if (not self.use_boundary_2) and (not self.use_boundary_4) and (not self.use_boundary_8):
-            return feat_out, feat_out16, feat_out32
+            return (feat_out, feat_out16, feat_out32) + depth_outputs
 
     def init_weight(self):
         for ly in self.children():

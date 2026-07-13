@@ -269,10 +269,71 @@ class AuxiliaryLoss(nn.Module):
         return torch.as_tensor(total, device=device)
 
 
+class MaskedDepthL1Loss(nn.Module):
+    """L1 depth-regression loss restricted to valid supervised pixels.
+
+    The prediction lives in normalised depth space; the metric ground truth is
+    standardised with ``(depth - mean) / std`` before the comparison. A pixel
+    contributes to the loss only when its ground-truth depth is positive, its
+    label is not ``ignore_lb``, and (with ``foreground_only``) it belongs to a
+    foreground class. Batches without any valid pixel yield a zero loss that
+    still participates in the autograd graph.
+    """
+
+    def __init__(
+        self,
+        *,
+        mean: float,
+        std: float,
+        foreground_only: bool = True,
+        ignore_lb: int = 255,
+    ) -> None:
+        super().__init__()
+        if std <= 0:
+            raise ValueError("std must be positive")
+        self.mean = float(mean)
+        self.std = float(std)
+        self.foreground_only = bool(foreground_only)
+        self.ignore_lb = int(ignore_lb)
+
+    def forward(
+        self,
+        depth_pred: torch.Tensor,
+        depth_target: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> torch.Tensor:
+        if not torch.is_floating_point(depth_pred):
+            raise TypeError("depth_pred must be floating point")
+
+        if depth_pred.ndim == 4:
+            if depth_pred.shape[1] != 1:
+                raise ValueError("depth_pred must have a single channel")
+            depth_pred = depth_pred.squeeze(1)
+        if depth_target.ndim == 4:
+            depth_target = depth_target.squeeze(1)
+
+        depth_target = depth_target.to(device=depth_pred.device, dtype=depth_pred.dtype)
+        labels = labels.to(device=depth_pred.device)
+
+        if depth_pred.shape != depth_target.shape or depth_pred.shape != labels.shape:
+            raise ValueError("depth_pred, depth_target, and labels must share spatial shape")
+
+        valid = (depth_target > 0) & (labels.to(torch.long) != self.ignore_lb)
+        if self.foreground_only:
+            valid = valid & (labels.to(torch.long) > 0)
+
+        if not bool(valid.any()):
+            return depth_pred.sum() * 0.0
+
+        normalized_target = (depth_target - self.mean) / self.std
+        return torch.abs(depth_pred - normalized_target)[valid].mean()
+
+
 __all__ = [
     "OhemCELoss",
     "WeightedOhemCELoss",
     "DetailAggregateLoss",
+    "MaskedDepthL1Loss",
     "dice_loss_func",
     "AuxiliaryLoss",
 ]

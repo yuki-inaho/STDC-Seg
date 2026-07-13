@@ -557,11 +557,15 @@ def run_rgbd_cpu_smoke(
         drop_last=False,
     )
 
+    depth_head_cfg = getattr(cfg.model, "depth_head", None)
+    depth_head_enabled = bool(depth_head_cfg is not None and depth_head_cfg.enabled)
+
     model = build_rgbd_model(
         backbone=str(cfg.model.backbone),
         n_classes=int(cfg.model.n_classes),
         in_channels=int(cfg.model.in_channels),
         use_boundary_8=bool(getattr(cfg.model, "use_boundary_8", True)),
+        use_depth_head=depth_head_enabled,
     )
     pretrain_report: dict[str, Any] | None = None
     if pretrain_backbone:
@@ -586,6 +590,23 @@ def run_rgbd_cpu_smoke(
     aux_criterion = aux_criterion.to(target_device)
     if boundary_criterion is not None:
         boundary_criterion = boundary_criterion.to(target_device)
+
+    depth_criterion = None
+    depth_loss_weight = 0.0
+    if depth_head_enabled:
+        from rgbd_seg.losses import MaskedDepthL1Loss
+
+        depth_criterion = MaskedDepthL1Loss(
+            mean=float(depth_head_cfg.norm_mean),
+            std=float(depth_head_cfg.norm_std),
+            foreground_only=bool(depth_head_cfg.foreground_only),
+            ignore_lb=int(cfg.data.ignore_value),
+        ).to(target_device)
+        depth_loss_weight = float(depth_head_cfg.loss_weight)
+    # The depth channel of the prepared batch equals metric depth only when
+    # its normalisation is identity; recover meters explicitly instead.
+    depth_channel_mean = float(cfg.model.normalization.mean[3])
+    depth_channel_std = float(cfg.model.normalization.std[3])
     optimizer = build_rgbd_optimizer(
         model.parameters(),
         kind=str(cfg.optimizer.name),
@@ -644,16 +665,28 @@ def run_rgbd_cpu_smoke(
 
         autocast_ctx = _autocast_context(resolved_precision, device=target_device)
 
+        depth_target_meters = None
+        if depth_head_enabled:
+            depth_target_meters = data[:, 3] * depth_channel_std + depth_channel_mean
+
         def _loss_fn() -> torch.Tensor:
             with autocast_ctx:
                 outputs = model(data)
-                return compute_rgbd_loss(
+                if depth_head_enabled:
+                    depth_pred = outputs[-1]
+                    outputs = outputs[:-1]
+                loss = compute_rgbd_loss(
                     outputs=outputs,
                     mask=target,
                     main_criterion=main_criterion,
                     aux_criterion=aux_criterion,
                     boundary_criterion=boundary_criterion,
                 )
+                if depth_head_enabled:
+                    loss = loss + depth_loss_weight * depth_criterion(
+                        depth_pred, depth_target_meters, target
+                    )
+                return loss
 
         if isinstance(optimizer, LeSamOptimizer):
             first_loss, second_loss = run_lesam_step(
@@ -825,6 +858,17 @@ def run_rgbd_cpu_smoke(
         "optimizer_mode_events": optimizer_mode_events,
         "pretrain_backbone": str(pretrain_backbone) if pretrain_backbone else None,
         "pretrain_report": pretrain_report,
+        "depth_head": (
+            {
+                "enabled": True,
+                "loss_weight": depth_loss_weight,
+                "norm_mean": float(depth_head_cfg.norm_mean),
+                "norm_std": float(depth_head_cfg.norm_std),
+                "foreground_only": bool(depth_head_cfg.foreground_only),
+            }
+            if depth_head_enabled
+            else {"enabled": False}
+        ),
     }
 
     run_manifest_path = manifest_dir / "run_manifest.json"

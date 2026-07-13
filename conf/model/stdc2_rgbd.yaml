@@ -8,3 +8,12 @@ normalization:
   mean: [103.53, 116.28, 123.675, 0.0]
   std: [57.375, 57.12, 58.395, 1.0]
   bgr_to_rgb: false
+depth_head:
+  enabled: false
+  loss_weight: 1.0
+  # Standardisation parameters for the regression target, measured on the
+  # train split (foreground-mask valid-depth pixels, meters).
+  # Evidence: runs/rgbd/depth_stats_train.json
+  norm_mean: 0.8525
+  norm_std: 0.2744
+  foreground_only: true
